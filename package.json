@@ -1,6 +1,6 @@
 {
   "name": "magpie-sparkdash",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "scripts": {
     "test": "node test/smoke.mjs"
   },
