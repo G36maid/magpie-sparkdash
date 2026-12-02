@@ -833,13 +833,13 @@ export const SparkdashPlugin = async (input, options) => {
           label: "Report queue depth as load",
           description: "When on, each engine's waiting-request count is reported to magpie as the model's load, so Busy models last sends requests elsewhere while the engine is queueing. Off: the plugin is a plain provider and magpie always routes to it as listed.",
           labels: {
-            zh: "回报队列深度为负载",
+            zh: "将队列深度上报为负载",
             "zh-TW": "回報佇列深度為負載",
             ja: "キューの深さを負荷として報告",
             de: "Warteschlange als Last melden",
           },
           descriptions: {
-            zh: "开启后，每台引擎的等待请求数会作为模型负载回报给 magpie，引擎排队时「忙碌模型靠后」会把请求发往别处。关闭后本插件只是普通供应商，magpie 始终按列表路由。",
+            zh: "开启后，每台引擎的等待请求数会作为模型负载上报给 magpie，引擎排队时「忙碌模型靠后」会把请求发往别处。关闭后本插件只是普通供应商，magpie 始终按列表路由。",
             "zh-TW": "開啟後，每台引擎的等待請求數會作為模型負載回報給 magpie，引擎排隊時「忙碌模型靠後」會把請求發往別處。關閉後本外掛只是普通供應商，magpie 始終按列表路由。",
             ja: "オンにすると、各エンジンの待ちリクエスト数がモデルの負荷として magpie に報告され、エンジンがキューイングしている間「Busy models last」が他の候補へ振り分けます。オフでは普通のプロバイダーとして動作します。",
             de: "Ist dies an, wird die Zahl wartender Anfragen jeder Engine als Last des Modells an magpie gemeldet, sodass „Busy models last“ Anfragen bei Warteschlangen umleitet. Aus: das Plugin ist ein gewöhnlicher Anbieter.",
