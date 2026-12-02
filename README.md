@@ -132,6 +132,9 @@ parameter on purpose, because a browser socket cannot set headers.
 <details>
 <summary>Notes on reaching the engines</summary>
 
+- **Trust**: the dash decides where prompts and engine keys go — engine
+  addresses come from the dash's own reports, and requests carry the
+  engine `apiKey`. Point the plugin only at a dash you control.
 - The plugin reaches each engine at the **dash host's** name for units running
   on the dash host, and at each remote unit's `lanIp` for the rest — dash and
   engines must be reachable from the machine magpie runs on, by those names.
