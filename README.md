@@ -55,7 +55,8 @@ magpie plugin login sparkdash                             # only for an engine b
 
 Then turn on **Busy models last** in magpie's Settings (or
 `"busyLoad": 50` in `~/.config/magpie/settings.json`) and pick
-`sparkdash/<model>` in an agent or a routing group.
+`sparkdash/<model>` in an agent or a routing group. The provider shows
+up as **sparkDash**.
 
 ## Options
 

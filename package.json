@@ -17,13 +17,14 @@
   "files": [
     "index.mjs",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "icon.png"
   ],
   "magpie": {
     "name": "magpie-sparkdash",
     "summary": {
       "en": "Point it at sparkDash: your fleet's local engines become magpie providers, with live queue-depth load routing"
     },
-    "icon": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ccircle cx='12' cy='13' r='9' fill='none' stroke='%23e8a830' stroke-width='2'/%3E%3Cpath d='M12 13l4.5-5.5' stroke='%23e8a830' stroke-width='2' stroke-linecap='round'/%3E%3Ccircle cx='12' cy='13' r='1.6' fill='%23e8a830'/%3E%3C/svg%3E"
+    "icon": "icon.png"
   }
 }
