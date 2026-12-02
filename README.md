@@ -66,7 +66,9 @@ Then:
 
 > **⚠️ Trust** — the dash decides where prompts and engine keys go: engine
 > addresses come from the dash's own reports, and requests carry the engine
-> `apiKey`. Point the plugin only at a dash you control.
+> `apiKey`. Point the plugin only at a dash you control, or one behind a
+> private network (a Tailscale tailnet, a VPN, your LAN) rather than the
+> open internet.
 
 ## What it discovers
 
