@@ -41,7 +41,10 @@ const RETRY_MS = 5_000       // websocket reconnect delay
 const FETCH_TIMEOUT_MS = 4_000
 const DISCOVER_WAIT_MS = 5_000  // a listing waits this long for the first snapshot
 
-const ICON = "icon.png"   // sparkDash's own lightning mark, same as the package's
+// sparkDash's icon, from icons/icon-192.png in the dashboard repo
+const ICON_B64 =
+  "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"
+const ICON = "data:image/png;base64," + ICON_B64   // sparkDash's lightning mark, same as the package's
 
 const log = (...a) => console.log(PLUGIN_TAG, ...a)
 
@@ -399,7 +402,7 @@ export const SparkdashPlugin = async (input, options) => {
               type: "success",
               key: "sparkdash-local",
               accountId: new URL(dash).host,
-              metadata: { dash },
+              metadata: { dash, email: new URL(dash).host },
             }
           },
         },
