@@ -1,0 +1,29 @@
+{
+  "name": "magpie-sparkdash",
+  "version": "0.1.0",
+  "description": "magpie plugin provider fed by sparkDash: give it your sparkDash URL and it serves every model your DGX Spark fleet's engines expose, with each engine's live queue depth reported as model load — so magpie's Busy-models-last routing detours to the cloud while an engine is queueing and comes back the moment it is free. Everything else is discovered from sparkDash itself (units, engine ports, models, context lengths); engine health polling is the fallback when the websocket is away.",
+  "type": "module",
+  "main": "./index.mjs",
+  "license": "MIT",
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "sparkdash",
+    "dgx-spark",
+    "tensorfold",
+    "local-llm",
+    "queue-depth"
+  ],
+  "files": [
+    "index.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "magpie": {
+    "name": "magpie-sparkdash",
+    "summary": {
+      "en": "Point it at sparkDash: your fleet's local engines become magpie providers, with live queue-depth load routing"
+    },
+    "icon": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ccircle cx='12' cy='13' r='9' fill='none' stroke='%23e8a830' stroke-width='2'/%3E%3Cpath d='M12 13l4.5-5.5' stroke='%23e8a830' stroke-width='2' stroke-linecap='round'/%3E%3Ccircle cx='12' cy='13' r='1.6' fill='%23e8a830'/%3E%3C/svg%3E"
+  }
+}
