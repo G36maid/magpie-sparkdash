@@ -181,6 +181,9 @@ flowchart LR
 - A fresh model on a restarted engine is picked up by the websocket snapshot,
   the `/health` poll, and the periodic re-discovery (6 h); capabilities are
   fetched again whenever a model list changes.
+- No engine serves the request → the plugin answers 503 itself instead of
+  sending the prompt anywhere: the configured base could be another
+  service's port.
 - magpie's group setting `firstToken` (e.g. 120–150 s) still makes a good fuse
   for a hung engine.
 

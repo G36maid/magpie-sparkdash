@@ -933,7 +933,19 @@ export const SparkdashPlugin = async (input, options) => {
               }
               return fetch(targetUrl, { ...init, headers })
             }
-            return fetch(req, init)
+            // No engine serves this (or none is known): answer here rather than
+            // send the prompt to the configured base — localhost:8888 is other
+            // services' port too (Jupyter's, among others).
+            const message = requestedModel
+              ? `no sparkDash engine serving ${requestedModel} is reachable; sign in to a dash that reports one, or pin the engine in the plugin options`
+              : `no sparkDash engine is reachable; sign in to a dash that reports one, or pin the engines in the plugin options`
+            log("no engine for the request; answering 503 instead of sending it anywhere")
+            return new Response(
+              JSON.stringify({
+                error: { message, type: "service_unavailable", code: "sparkdash_no_engine" },
+              }),
+              { status: 503, headers: { "content-type": "application/json" } },
+            )
           },
         }
       },

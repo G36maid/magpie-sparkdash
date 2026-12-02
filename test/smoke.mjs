@@ -155,6 +155,17 @@ const echoed = await res.json()
 check("fetch routed to engine base",
   echoed?.echo === "/v1/chat/completions", JSON.stringify(echoed))
 
+// 5b. a model no engine serves → 503 from the plugin itself, never sent elsewhere
+const res503 = await loader.fetch("http://placeholder/v1/chat/completions", {
+  method: "POST",
+  headers: { authorization: "Bearer sparkdash", "content-type": "application/json" },
+  body: JSON.stringify({ model: "model-nobody-serves", messages: [] }),
+})
+const err503 = await res503.json().catch(() => null)
+check("unknown model → 503 answered by the plugin",
+  res503.status === 503 && err503?.error?.message?.includes("model-nobody-serves"),
+  `${res503.status} ${JSON.stringify(err503)}`)
+
 // 6. sign-in authorize checks the dash's /api/health
 const auth = await plugin.auth.methods[0].authorize({ dash: "http://127.0.0.1:9392" })
 check("authorize succeeds vs mock dash", auth?.type === "success",
