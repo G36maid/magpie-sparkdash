@@ -1,10 +1,10 @@
 {
   "name": "magpie-sparkdash",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "scripts": {
     "test": "node test/smoke.mjs"
   },
-  "description": "magpie plugin provider fed by sparkDash: give it your sparkDash URL and it serves every model your DGX Spark fleet's engines expose, with each engine's live queue depth reported as model load — so magpie's Busy-models-last routing detours to the cloud while an engine is queueing and comes back the moment it is free. Everything else is discovered from sparkDash itself (units, engine ports, models, context lengths); engine health polling is the fallback when the websocket is away.",
+  "description": "magpie plugin provider fed by sparkDash: give it your sparkDash URL and it serves every model your DGX Spark fleet's engines expose, with each engine's live queue depth reported as model load (100 + 25 per waiting request, or lane-based) — so magpie's Busy-models-last routing detours to the cloud while an engine is queueing and comes back the moment it is free — plus live queue tags in the model pickers and a fleet status card. Everything else is discovered from sparkDash itself (units, engine ports, models, backends, context lengths); the dash's REST snapshot is the websocket's fallback, per-engine /health the last resort.",
   "type": "module",
   "main": "./index.mjs",
   "license": "MIT",
