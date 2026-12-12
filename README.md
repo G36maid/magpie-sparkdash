@@ -14,7 +14,7 @@ and magpie stops standing in an engine's queue when other clients have filled it
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![sparkDash](https://img.shields.io/badge/sparkDash-%E2%89%A52.31-orange)](https://github.com/MiaAI-Lab/sparkDash)
 [![magpie](https://img.shields.io/badge/magpie-plugin-8A2BE2)](https://usemagpie.ai/docs/plugins)
-[![tests](https://img.shields.io/badge/tests-smoke%2010%2F10-success)](test/smoke.mjs)
+[![tests](https://img.shields.io/badge/tests-smoke%2023%2F23-success)](test/smoke.mjs)
 
 *Give it one thing — where sparkDash is. Everything else is discovered.*
 
@@ -32,8 +32,17 @@ sensor. This plugin is the sensor:
 | engine queue | load reported | routing |
 |:---:|:---:|---|
 | empty | `0` | spark leads, as usual |
-| queueing | `100` | cloud candidates lead, at once |
+| queueing | `100 + 25 × waiting` | cloud candidates lead, at once |
 | queue empties | `0` | spark leads again, next turn |
+
+The value magpie sees is depth-aware: 100 the moment a queue forms, 25 more
+per waiting request, so the routing trace shows how deep it was — and a
+`busyLoad` of exactly 100 ("as busy as the engine serves at once") demotes
+once a queue has formed, the way magpie's own load scale means it. The
+provider editor's **Lane-based load** switch swaps the scale for the engine's
+own numbers (see [Options](#options)), and every model also carries a live
+tag — engine count (`2×`) and queue depth (`queue 3`) once every engine
+serving it is queueing — in magpie's model pickers.
 
 Nothing is rejected and the engine is never touched: local-only jobs that *want*
 to queue keep queueing exactly as before. When sparkDash and the engines are
@@ -60,7 +69,8 @@ token-protected dash (`SPARKDASH_TOKEN`) can be given as
 Then:
 
 1. Turn on **Busy models last** in magpie's Settings (`"busyLoad": 50` in
-   `~/.config/magpie/settings.json` is a good default; any threshold 1–99 works).
+   `~/.config/magpie/settings.json` is a good default; any threshold 1–99 works —
+   100 only demotes once a queue has actually formed).
 2. Pick `sparkdash/<model>` in an agent or a routing group. The provider shows
    up as **sparkDash**.
 
@@ -81,9 +91,12 @@ Everything, from sparkDash itself — nothing to configure per unit:
 - the queue depth of each port, once per second from the websocket.
 
 Two engines serving the same model are one candidate pool: the request goes to
-the one with the fewest waiting requests (ties broken by running requests, then
-round-robin), and the model reads as free while at least one engine's queue is
-empty.
+the one with the fewest waiting requests (ties broken by running requests,
+then serving lanes, then round-robin), and the model reads as free while at
+least one engine's queue is empty. A model the engine lists on `/v1/models`
+but the dash does not report as served (llama-swap lists every configured
+model, loaded or not) is not listed: the snapshot's model set wins, so a
+request never lands on a model that is not actually loaded.
 
 ## Compatibility
 
@@ -98,6 +111,13 @@ and when that landed:
 | `llmApiKeyPorts` — per-port API-key gateways (optional read) | 1.4.4 |
 | TensorFold queue depth (`live.waiting`) | 1.9.0 |
 | `/api/health` with `authMode` — the sign-in check | 1.8.6 (first tagged release with it: 2.31.0) |
+
+Also read, when the dash reports them (all optional — the plugin degrades
+gracefully on an older dash): `metrics.llm[].backend` (shown in model names),
+`requestsRunning` / `slotsActive` and `slotsTotal` (lane-aware load and
+tie-breaks), the snapshot envelope's `refreshInterval` (staleness threshold
+that grows with a slow-polling dash), and the REST snapshot endpoints
+`GET /api/sparks` + `GET /api/sparks/:id/metrics` as the websocket's fallback.
 
 In practice **sparkDash ≥ 2.31** signs in and reports load; an older dash fails
 the sign-in check with a clear message. No minimum is claimed for magpie: the
@@ -127,6 +147,10 @@ parameter on purpose, because a browser socket cannot set headers.
                                         //   (or append ?token=… to the address)
   "provider": "sparkdash",              // provider id in magpie (optional)
   "apiKey": "sk-…",                     // Bearer key sent to every engine (optional)
+  "concurrency": 4,                      // requests magpie sends at once per
+                                        //   account before queueing (default 4;
+                                        //   raise it when several engines serve
+                                        //   the same model)
   "engines": [                          // optional: pin engines instead of (or in
     "http://your-sparkdash:8888",       //   addition to) discovering them from
     { "url": "http://spark-2:8888",     //   sparkDash; per-engine apiKey overrides
@@ -143,17 +167,26 @@ parameter on purpose, because a browser socket cannot set headers.
   engines must be reachable from the machine magpie runs on, by those names.
   Pin `engines` when that does not hold (dash behind a reverse proxy or NAT).
 - Engine discovery works over sparkDash's websocket (`/ws`, token auth
-  included). With `engines` pinned, the plugin polls each engine's `/health`
-  directly and the websocket is not required; pinned engines are additionally
-  polled even while the websocket is up.
+  included). When the websocket is away but the dash answers, the plugin falls
+  back to the dash's REST snapshot (`GET /api/sparks` +
+  `GET /api/sparks/:id/metrics`) — every backend's queue depth, not only
+  TensorFold's `/health`. Only when even the dash is away does it poll each
+  engine directly. With `engines` pinned, the plugin polls each engine's
+  `/health` directly and the websocket is not required; pinned engines are
+  additionally polled even while the websocket is up.
 - Any OpenAI-compatible engine on a monitored port works (TensorFold answers
   `owned_by: tensorfold`); a missing `/health` degrades gracefully — the engine
   is still counted reachable via `/v1/models`, minus the queue depth.
-- The provider editor's **Report queue depth as load** switch turns load
-  reporting off without touching discovery; on switch-off the last reports are
-  retracted.
+- The provider editor's switches: **Report queue depth as load** turns load
+  reporting off without touching discovery (on switch-off the last reports are
+  retracted); **Lane-based load** scales load by the engine's serving lanes
+  (100 × (running + waiting) ÷ lanes — a full-but-not-queueing engine reads up
+  to 100, a queue pushes past it) instead of the queue-only scale;
+  **Show queue state as a model tag** puts the live engine count and queue
+  depth in magpie's model pickers.
 - Several signed-in sparkDash addresses are watched in parallel, one monitor
-  each.
+  each — and each account's load reports carry their own account, so two
+  fleets never overwrite each other's numbers.
 </details>
 
 ## How it works
@@ -169,26 +202,34 @@ flowchart LR
     M[magpie gateway]
 
     SD -- "1 Hz snapshots<br/>requestsWaiting per port" --> P
-    P -- "load: waiting &gt; 0 ? 100 : 0" --> M
+    P -- "load: 0 idle, 100 + 25/waiting<br/>live tags, per account" --> M
     P -- "route requests<br/>to the least-busy engine" --> E1
     P --> E2
-    P -. "/health fallback<br/>when the ws is away" .-> E1
+    P -. "REST snapshot /health fallback<br/>when the ws is away" .-> SD
+    P -. "engine /health" .-> E1
     M -- "Busy models last" --> CLOUD[cloud candidates]
 ```
 
-- The websocket is watched for silence: no snapshot for 20 s means a half-open
+- The websocket is watched for silence: no snapshot for 20 s (or three of the
+  dash's own `refreshInterval`, whichever is longer) means a half-open
   connection — it is closed (reconnect with exponential backoff, 5 s → 60 s
-  cap) and `/health` polling takes over every 10 s.
+  cap) and the dash's REST snapshot (`/api/sparks` +
+  `/api/sparks/:id/metrics`) takes over every 10 s, then each engine's
+  `/health` directly when even the dash is away.
 - Load reports are re-sent as a heartbeat every two minutes even when nothing
-  changes, well inside magpie's five-minute load TTL.
+  changes, well inside magpie's five-minute load TTL; each report carries the
+  account it belongs to, plus a provider-wide copy as the fallback for
+  accounts without their own.
 - A fresh model on a restarted engine is picked up by the websocket snapshot,
-  the `/health` poll, and the periodic re-discovery (6 h); capabilities are
+  the fallback polls, and the periodic re-discovery (6 h); capabilities are
   fetched again whenever a model list changes.
 - No engine serves the request → the plugin answers 503 itself instead of
   sending the prompt anywhere: the configured base could be another
   service's port.
 - magpie's group setting `firstToken` (e.g. 120–150 s) still makes a good fuse
   for a hung engine.
+- The quota card (`magpie quota`) shows the fleet's live status line — engines
+  online and requests queued — from the same monitor.
 
 ## Testing
 
@@ -196,8 +237,10 @@ Zero dependencies, against in-process mock servers standing in for the engine
 and the dashboard:
 
 ```bash
-npm test        # node test/smoke.mjs — 10 checks: discovery, load flips,
-                # routing, sign-in, ws snapshot, pinned-mode isolation
+npm test        # node test/smoke.mjs — 23 checks: discovery, load scale and
+                # flips, lane-based load, tags, account-scoped reports,
+                # routing, sign-in, ws snapshot, REST fallback, llama-swap
+                # model-set authority, pinned-mode isolation
 ```
 
 ## Sources
