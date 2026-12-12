@@ -7,15 +7,23 @@
 //     (using the dash host for local units and each unit's lanIp for remote ones),
 //   - discovers each engine's model id(s), capabilities, and context length,
 //   - declares all of them as one magpie provider (sparkdash/<model>),
-//   - reports each model's load as the engine's queue depth
-//     (waiting > 0 => load past any BusyLoad threshold, so magpie's
+//   - reports each model's load from the engine's queue depth
+//     (waiting > 0 => load past any BusyLoad threshold, scaled with the
+//     queue's depth: 100 + 25 per waiting request, so magpie's
 //     Busy-models-last routing sends the request to a ready candidate
-//     instead of standing in the engine's queue),
+//     instead of standing in the engine's queue — and the routing trace
+//     shows how deep the queue was),
+//   - tags each model live with what it can see (engine count, queue depth
+//     once every engine serving it is queueing), so model pickers show the
+//     fleet's state without opening sparkDash,
 // and keeps those reports fresh while sparkDash streams (including a periodic
-// heartbeat before magpie's 5-minute load TTL expires). When the websocket is
-// away or stale it polls each engine's /health directly; when no source is
-// reachable (or the GUI load-reporting toggle is off) it retracts its reports,
-// and magpie routes as it would without the plugin (fail-open).
+// heartbeat before magpie's 5-minute load TTL). When the websocket is away
+// the plugin first falls back to sparkDash's REST snapshot
+// (GET /api/sparks + /api/sparks/:id/metrics — every backend's queue depth,
+// not only TensorFold's /health), then to polling each engine directly;
+// when no source is reachable (or the GUI load-reporting toggle is off) it
+// retracts its reports, and magpie routes as it would without the plugin
+// (fail-open).
 //
 // The sign-in asks one question — where sparkDash is. No key is required for
 // an open sparkDash; a token-protected dash can be given as
@@ -31,17 +39,28 @@
 //
 // Routing notes, from magpie's own docs and code:
 //   - settings' busyLoad ("Busy models last") is compared strictly greater:
-//     report 100 while waiting > 0 so any threshold from 1..99 marks it busy.
+//     report past 100 while waiting > 0 so any threshold from 1..99 marks it
+//     busy (and a threshold of exactly 100 — "as busy as the engine serves
+//     at once" — also marks it once a queue has formed). The "lane-based
+//     load" option switches to the engine's own numbers: 100 × (running +
+//     waiting) / slotsTotal, so a full-but-not-queueing engine reads up to
+//     100 and a queue pushes past it.
 //   - load reports expire after five minutes; this plugin refreshes before
-//     that even when load stays unchanged.
+//     that even when load stays unchanged. Reports carry the account they
+//     belong to when magpie names one (input.magpie.account), so two
+//     signed-in dashes never overwrite each other's load.
 //   - busyOf looks the model up by the plugin's own id of it (OwnModelID),
 //     so the loads map is keyed by the engine's model id as the engine
 //     names it, which is what discovery stores.
+//   - a model an engine lists on /v1/models but sparkDash does not report as
+//     served (llama-swap lists every configured model, loaded or not) is not
+//     listed: the snapshot's model set wins, so a request never lands on a
+//     model that is not actually loaded.
 
 import { readFileSync } from "node:fs"
 
 const PLUGIN_TAG = "[magpie-sparkdash]"
-const DEFAULT_POLL_MS = 10_000          // /health fallback poll
+const DEFAULT_POLL_MS = 10_000          // /health + REST fallback poll
 const DEFAULT_RETRY_MS = 5_000          // initial websocket reconnect delay
 const DEFAULT_MAX_RETRY_MS = 60_000     // cap for reconnect backoff
 const DEFAULT_FETCH_TIMEOUT_MS = 4_000
@@ -49,6 +68,10 @@ const DEFAULT_DISCOVER_WAIT_MS = 5_000  // a listing waits this long for initial
 const DEFAULT_HEARTBEAT_MS = 120_000    // resend load before magpie's 5-minute TTL
 const DEFAULT_STALE_WS_MS = 20_000      // 1 Hz snapshots; 20s silence => half-open ws
 const DEFAULT_REFRESH_MS = 6 * 60 * 60 * 1000
+const DEFAULT_CONCURRENCY = 4
+const LOAD_STEP = 25                    // load points per waiting request past 100
+const LOAD_CAP = 9_999                  // below magpie's own 10000 sanity cap
+const TAG_MAX = 16                      // magpie trims tags at 16 characters
 const PLACEHOLDER_API_KEY = "sparkdash"
 
 // Single source of truth for the icon: read icon.png bundled alongside this file
@@ -68,11 +91,57 @@ const log = (...a) => console.log(PLUGIN_TAG, ...a)
 const positiveMs = (v, fallback) =>
   typeof v === "number" && Number.isFinite(v) && v > 0 ? v : fallback
 
+const positiveInt = (v, fallback) =>
+  typeof v === "number" && Number.isInteger(v) && v > 0 ? v : fallback
+
 const formatHostPort = (host, port) => {
   const clean = String(host ?? "").trim().replace(/^\[(.*)\]$/, "$1")
   if (!clean) return null
   const bracketed = clean.includes(":") ? `[${clean}]` : clean
   return `${bracketed}:${port}`
+}
+
+// Load while only the queue is watched: 0 while nothing waits, past 100 once
+// something does (magpie: "100 is as busy as the vendor serves at once; a
+// vendor that queues reports past it").
+const queueLoadOf = (waiting) =>
+  typeof waiting === "number" && waiting > 0
+    ? Math.min(100 + LOAD_STEP * Math.round(waiting), LOAD_CAP)
+    : 0
+
+// Lane-based load: the share of the engine's serving lanes in use. Returns
+// null when the engine's lane count is unknown (queue-only reporting then).
+const honestLoadOf = (running, waiting, lanes) => {
+  if (typeof lanes !== "number" || !(lanes > 0)) return null
+  const r = typeof running === "number" && running > 0 ? running : 0
+  const w = typeof waiting === "number" && waiting > 0 ? waiting : 0
+  return Math.min(Math.max(0, Math.round((100 * (r + w)) / lanes)), LOAD_CAP)
+}
+
+// How long without a snapshot before the ws is presumed half-open. A dash
+// may poll as slowly as 60 s (refreshInterval in the snapshot envelope), so
+// the threshold grows with it instead of misfiring.
+const staleThresholdOf = (staleWsMs, refreshIntervalMs) =>
+  Math.max(
+    positiveMs(staleWsMs, DEFAULT_STALE_WS_MS),
+    typeof refreshIntervalMs === "number" && refreshIntervalMs > 0
+      ? refreshIntervalMs * 3 + 5_000
+      : 0,
+  )
+
+// The live model tag: engine count once there are several, and the deepest
+// queue once every engine serving the model is queueing.
+const tagOf = (engines) => {
+  const list = Array.isArray(engines) ? engines.filter(Boolean) : []
+  if (!list.length) return ""
+  const parts = []
+  if (list.length > 1) parts.push(`${list.length}×`)
+  const queued = list.filter((e) => (e?.waiting ?? 0) > 0)
+  if (queued.length === list.length) {
+    const depth = Math.max(...list.map((e) => e?.waiting ?? 0))
+    parts.push(`queue ${depth}`)
+  }
+  return parts.join(" · ").slice(0, TAG_MAX)
 }
 
 // Parse a sparkDash URL, preserving any reverse-proxy subpath and extracting
@@ -171,10 +240,14 @@ class Engine {
     this.context = null
     this.waiting = null                 // queue depth, last known (number | null)
     this.running = null                 // active requests / connections (number | null)
+    this.slotsTotal = null              // serving lanes, when the dash reports them
     this.available = false
     this.seen = false                   // has at least one known model id
     this.capsLoaded = false             // /v1/models capabilities fetched for current models
-    this.wsManaged = false              // true when sparkDash snapshots report this engine
+    this.dashManaged = false            // true when sparkDash snapshots report this engine
+    this.backend = null                 // sparkDash's backend label (TensorFold, vLLM, ...)
+    this.ownedBy = null                 // /v1/models owned_by, when it names the engine
+    this.snapshotModels = null          // Set of model ids the last snapshot reported served
     this._discovering = null
   }
 
@@ -216,6 +289,11 @@ class Engine {
     this.models = next
     this.modelId = clean[0]
     this.seen = true
+    // What the dash reports as served is authoritative: llama-swap lists
+    // every configured model on /v1/models, loaded or not, and only the
+    // loaded one should be listed (routing to an unloaded one swaps the
+    // model in and evicts the running one).
+    this.snapshotModels = new Set(clean)
     if (changed) this.capsLoaded = false
     return changed || !this.capsLoaded
   }
@@ -251,15 +329,28 @@ class Engine {
         ? !!caps.tool_call
         : !!(caps?.tools)
       next.set(id, { reasoning, toolCall })
+      const owner = typeof item?.owned_by === "string" ? item.owned_by.trim() : ""
+      if (owner && owner !== "organization" && owner !== "owner") {
+        if (!this.ownedBy) this.ownedBy = owner
+      }
     }
     if (!next.size) {
       return false
     }
-    this.models = next
-    this.modelId = next.keys().next().value
+    // The snapshot's served set wins over the engine's whole list; keep the
+    // full list only when the two have nothing in common (a stale snapshot
+    // while the engine switched models, or an id the dash never names).
+    let served = next
+    if (this.snapshotModels && this.snapshotModels.size) {
+      const known = new Map([...next].filter(([id]) => this.snapshotModels.has(id)))
+      if (known.size) served = known
+    }
+    this.models = served
+    this.modelId = served.keys().next().value
     this.seen = true
     this.capsLoaded = true
     this.available = true
+    if (!this.backend && this.ownedBy) this.backend = this.ownedBy
     try {
       const h = await fetchJson(`${this.base}/health`, {
         timeoutMs: this.fetchTimeoutMs,
@@ -267,6 +358,9 @@ class Engine {
       })
       if (typeof h?.contextLength === "number" && h.contextLength > 0) {
         this.context = h.contextLength
+      }
+      if (typeof h?.slotsTotal === "number" && h.slotsTotal > 0) {
+        this.slotsTotal = h.slotsTotal
       }
     } catch { /* context stays unknown; magpie uses its default */ }
     return true
@@ -294,6 +388,9 @@ class Engine {
           }
           if (typeof h?.contextLength === "number" && h.contextLength > 0) {
             this.context = h.contextLength
+          }
+          if (typeof h?.slotsTotal === "number" && h.slotsTotal > 0) {
+            this.slotsTotal = h.slotsTotal
           }
         } else {
           this.waiting = null
@@ -323,6 +420,8 @@ function startMonitor({
   engines: pinned,
   defaultApiKey,
   isLoadEnabled,
+  isHonestLoad,
+  isQueueTag,
   timings,
 }) {
   const {
@@ -338,13 +437,18 @@ function startMonitor({
 
   const dashParsed = dash ? parseDashInput(dash) : null
   const engines = new Map()      // base -> Engine
+  const accountKeys = new Set()  // magpie accounts this monitor reports load for
   const reportedModels = new Set()
+  const taggedModels = new Set()
   let lastReport = ""
+  let lastBusyKey = ""
   let lastReportAt = 0
+  let lastTagsKey = ""
   let ws = null
   let wsUp = false
   let wsOpenedAt = 0
   let lastSnapshotAt = 0
+  let refreshIntervalMs = 0
   let wsDownLogged = false
   let currentRetryMs = retryMs
   let wsTimer = null
@@ -376,68 +480,132 @@ function startMonitor({
   }
   const fixed = pinned.length > 0
 
+  const dashHeaders = () => (dashToken ? { authorization: `Bearer ${dashToken}` } : undefined)
+
+  // One load call per recipient: provider-wide (the fallback for accounts
+  // without their own report) and once per account this monitor serves.
+  const sendLoads = (payload) => {
+    const recipients = [null, ...accountKeys]
+    let sent = 0
+    for (const account of recipients) {
+      try {
+        input.magpie?.load?.(provider, payload, account ? { account } : undefined)
+        sent++
+      } catch (err) {
+        log("load report failed:", err?.message ?? err)
+      }
+    }
+    return sent
+  }
+
+  const clearTags = (reason) => {
+    if (!taggedModels.size || !input.magpie?.tag) return
+    const tags = {}
+    for (const modelId of taggedModels) tags[modelId] = ""
+    try {
+      input.magpie.tag(provider, tags)
+      taggedModels.clear()
+      lastTagsKey = ""
+      if (reason) log(reason)
+    } catch { /* tag reporting away */ }
+  }
+
   const retract = (reason = "no source reachable; load reports retracted") => {
     if (reportedModels.size === 0 && lastReport === "") return
     const loads = {}
     for (const modelId of reportedModels) loads[modelId] = null
-    try {
-      input.magpie?.load?.(provider, loads)
-      reportedModels.clear()
-      lastReport = ""
-      lastReportAt = 0
-      log(reason)
-    } catch (err) {
-      log("load retract failed:", err?.message ?? err)
+    sendLoads(loads)
+    reportedModels.clear()
+    lastReport = ""
+    lastBusyKey = ""
+    lastReportAt = 0
+    log(reason)
+  }
+
+  const reportTags = (modelEngines) => {
+    if (!input.magpie?.tag) return
+    if (!isQueueTag()) {
+      clearTags("queue tags disabled; model tags cleared")
+      return
     }
+    const next = {}
+    for (const [modelId, list] of modelEngines) next[modelId] = tagOf(list)
+    for (const prev of taggedModels) {
+      if (next[prev] === undefined) next[prev] = ""
+    }
+    const key = JSON.stringify(next)
+    if (key === lastTagsKey) return
+    try {
+      input.magpie.tag(provider, next)
+      lastTagsKey = key
+      taggedModels.clear()
+      for (const k of Object.keys(next)) {
+        if (next[k]) taggedModels.add(k)
+      }
+    } catch { /* tag reporting away */ }
   }
 
   const report = () => {
-    if (!isLoadEnabled()) {
-      retract("load reporting disabled; load reports retracted")
-      return
-    }
+    // modelEngines is computed whatever the switches say: the tag is its own
+    // switch, independent of load reporting.
     const activeLoads = {}
+    const modelEngines = new Map() // modelId -> Engine[]
+    const honest = isHonestLoad()
     for (const e of engines.values()) {
       if (!e.seen || !e.available || typeof e.waiting !== "number") continue
-      const load = e.waiting > 0 ? 100 : 0
+      const load = honest
+        ? (honestLoadOf(e.running, e.waiting, e.slotsTotal) ?? queueLoadOf(e.waiting))
+        : queueLoadOf(e.waiting)
       for (const modelId of e.modelIds()) {
         // Multiple engines serving the same model: free if at least one has an empty queue.
         activeLoads[modelId] = activeLoads[modelId] === undefined
           ? load
           : Math.min(activeLoads[modelId], load)
+        if (!modelEngines.has(modelId)) modelEngines.set(modelId, [])
+        modelEngines.get(modelId).push(e)
       }
     }
-    const activeKeys = Object.keys(activeLoads).sort()
-    if (activeKeys.length === 0) {
-      retract()
-      return
+
+    if (isLoadEnabled()) {
+      const activeKeys = Object.keys(activeLoads).sort()
+      if (activeKeys.length === 0) {
+        retract()
+      } else {
+        const payload = {}
+        for (const k of activeKeys) payload[k] = activeLoads[k]
+        // Retract any model whose engine went away while other models stayed up.
+        for (const prev of reportedModels) {
+          if (payload[prev] === undefined) payload[prev] = null
+        }
+
+        const canonicalActive = {}
+        for (const k of activeKeys) canonicalActive[k] = activeLoads[k]
+        const key = JSON.stringify(canonicalActive)
+        const busyKey = JSON.stringify(
+          Object.fromEntries(activeKeys.map((k) => [k, activeLoads[k] > 0 ? 1 : 0])),
+        )
+        const now = Date.now()
+        const changed = key !== lastReport
+        const stale = now - lastReportAt >= heartbeatMs
+        if (changed || stale) {
+          sendLoads(payload)
+          // Depth changes are sent quietly (the routing trace reads them at
+          // decision time); a busy/free flip or the heartbeat is what gets a line.
+          if (busyKey !== lastBusyKey || stale) log("load report:", key)
+          lastReport = key
+          lastBusyKey = busyKey
+          lastReportAt = now
+          reportedModels.clear()
+          for (const k of activeKeys) {
+            if (payload[k] !== null) reportedModels.add(k)
+          }
+        }
+      }
+    } else {
+      retract("load reporting disabled; load reports retracted")
     }
 
-    const payload = {}
-    for (const k of activeKeys) payload[k] = activeLoads[k]
-    // Retract any model whose engine went away while other models stayed up.
-    for (const prev of reportedModels) {
-      if (payload[prev] === undefined) payload[prev] = null
-    }
-
-    const canonicalActive = {}
-    for (const k of activeKeys) canonicalActive[k] = activeLoads[k]
-    const key = JSON.stringify(canonicalActive)
-    const now = Date.now()
-    const changed = key !== lastReport
-    const stale = now - lastReportAt >= heartbeatMs
-    if (!changed && !stale) return
-
-    try {
-      input.magpie?.load?.(provider, payload)
-      lastReport = key
-      lastReportAt = now
-      reportedModels.clear()
-      for (const k of activeKeys) reportedModels.add(k)
-      if (changed) log("load report:", key)
-    } catch (err) {
-      log("load report failed:", err?.message ?? err)
-    }
+    reportTags(modelEngines)
   }
 
   // Resolve the engine's reachable HTTP host from a sparkDash unit snapshot:
@@ -451,15 +619,13 @@ function startMonitor({
     return hostPort ? `${proto}//${hostPort}` : null
   }
 
-  // sparkDash /ws: { type: "snapshot", sparks: [ ... ] }
-  const readSnapshot = (data) => {
-    if (data?.type !== "snapshot" || !Array.isArray(data.sparks)) return
-    lastSnapshotAt = Date.now()
-
+  // Apply a set of spark snapshot entries (from the websocket envelope or the
+  // REST fallback) to the engine map.
+  const applySnapshots = (sparkEntries) => {
     // Aggregate per base URL first so a worker unit reporting available: false
     // on a shared port cannot clobber the head unit's available: true reading.
-    const observed = new Map() // base -> { available, waiting, running, modelIds, context, unitId }
-    for (const s of data.sparks) {
+    const observed = new Map() // base -> { available, waiting, running, slotsTotal, modelIds, context, backend, unitId }
+    for (const s of sparkEntries) {
       if (!s?.online) continue
       const ports = new Set([...(s.llmPorts ?? []), ...(s.llmApiKeyPorts ?? [])])
       const metrics = Array.isArray(s.metrics?.llm) ? s.metrics.llm : []
@@ -483,8 +649,14 @@ function startMonitor({
         const running = typeof m.requestsRunning === "number" && Number.isFinite(m.requestsRunning)
           ? m.requestsRunning
           : (typeof m.slotsActive === "number" && Number.isFinite(m.slotsActive) ? m.slotsActive : null)
+        const slotsTotal = typeof m.slotsTotal === "number" && Number.isFinite(m.slotsTotal)
+          ? m.slotsTotal
+          : null
         const context = typeof m.contextLength === "number" && m.contextLength > 0
           ? m.contextLength
+          : null
+        const backend = typeof m.backend === "string" && m.backend.trim()
+          ? m.backend.trim()
           : null
 
         const prev = observed.get(base)
@@ -493,8 +665,10 @@ function startMonitor({
             available: Boolean(m.available),
             waiting,
             running,
+            slotsTotal,
             modelIds: mIds,
             context,
+            backend,
             unitId: s.id,
           })
         } else if (prev.available && m.available) {
@@ -505,10 +679,14 @@ function startMonitor({
           if (running !== null && (prev.running === null || running > prev.running)) {
             prev.running = running
           }
+          if (slotsTotal !== null && (prev.slotsTotal === null || slotsTotal < prev.slotsTotal)) {
+            prev.slotsTotal = slotsTotal
+          }
           for (const id of mIds) {
             if (!prev.modelIds.includes(id)) prev.modelIds.push(id)
           }
           if (context !== null && prev.context === null) prev.context = context
+          if (backend && !prev.backend) prev.backend = backend
         }
       }
     }
@@ -522,11 +700,13 @@ function startMonitor({
         engines.set(base, e)
         log(`discovered engine ${base} (unit ${info.unitId})`)
       }
-      e.wsManaged = true
+      e.dashManaged = true
+      if (info.backend) e.backend = info.backend
       if (info.available) {
         e.available = true
         e.waiting = info.waiting
         e.running = info.running
+        if (info.slotsTotal !== null) e.slotsTotal = info.slotsTotal
         if (info.context !== null) e.context = info.context
         const prevModelId = e.modelId
         const needsDiscover = e.syncModelsFromSnapshot(info.modelIds)
@@ -553,17 +733,28 @@ function startMonitor({
       }
     }
 
-    // Any previously WS-discovered engine absent from the snapshot (e.g. unit
+    // Any previously dash-discovered engine absent from the snapshot (e.g. unit
     // went offline or port removed) must be marked unavailable.
     for (const [base, e] of engines) {
       if (observed.has(base)) continue
-      if (!e.pinned || e.wsManaged) {
+      if (!e.pinned || e.dashManaged) {
         e.available = false
         e.waiting = null
         e.running = null
       }
     }
 
+    return discoverPromises
+  }
+
+  // sparkDash /ws: { type: "snapshot", sparks: [ ... ], refreshInterval? }
+  const readSnapshot = (data) => {
+    if (data?.type !== "snapshot" || !Array.isArray(data.sparks)) return
+    lastSnapshotAt = Date.now()
+    if (typeof data.refreshInterval === "number" && data.refreshInterval > 0) {
+      refreshIntervalMs = data.refreshInterval
+    }
+    const discoverPromises = applySnapshots(data.sparks)
     markReady()
     report()
     return discoverPromises
@@ -626,9 +817,44 @@ function startMonitor({
     }
   }
 
+  // REST fallback: sparkDash's own snapshot, per unit, when the websocket is
+  // away but the dash answers. Unlike per-engine /health (TensorFold only),
+  // this carries every backend's queue depth, model set and lanes.
+  const pollDashRest = async () => {
+    if (!dash || wsUp) return false
+    let list = null
+    try {
+      list = await fetchJson(`${dash}/api/sparks`, {
+        timeoutMs: fetchTimeoutMs,
+        headers: dashHeaders(),
+      })
+    } catch {
+      return false
+    }
+    const cfgs = Array.isArray(list?.sparks) ? list.sparks : []
+    const snaps = []
+    await Promise.allSettled(cfgs.map(async (cfg) => {
+      const id = typeof cfg?.id === "string" ? cfg.id.trim() : ""
+      if (!id) return
+      try {
+        const snap = await fetchJson(`${dash}/api/sparks/${encodeURIComponent(id)}/metrics`, {
+          timeoutMs: fetchTimeoutMs,
+          headers: dashHeaders(),
+        })
+        if (snap && typeof snap === "object") snaps.push(snap)
+      } catch { /* unit without a monitor (404), or away */ }
+    }))
+    if (!snaps.length) return false
+    applySnapshots(snaps)
+    return true
+  }
+
   // Fallback & pinned-engine poll:
-  // - Detects stale/half-open WS connections when snapshots stop arriving.
-  // - Polls all engines when WS is down/absent, or pinned engines not managed by WS.
+  // - Detects stale/half-open WS connections when snapshots stop arriving
+  //   (threshold grows with the dash's own refreshInterval).
+  // - Polls the dash's REST snapshot when the WS is away, then each engine
+  //   directly when even the dash is away, and pinned engines not named by
+  //   the dash in all cases.
   const poll = async () => {
     if (stopped || polling) return
     polling = true
@@ -636,17 +862,21 @@ function startMonitor({
       const now = Date.now()
       if (wsUp && dash) {
         const refAt = lastSnapshotAt || wsOpenedAt
-        if (refAt > 0 && now - refAt > staleWsMs) {
-          log("sparkDash websocket stale; reconnecting and falling back to /health")
+        const threshold = staleThresholdOf(staleWsMs, refreshIntervalMs)
+        if (refAt > 0 && now - refAt > threshold) {
+          log(`sparkDash websocket stale (${Math.round(threshold / 1000)}s without a snapshot); reconnecting and falling back to the REST snapshot`)
           wsUp = false
           wsDownLogged = true
           try { ws?.close() } catch { /* already */ }
         }
       }
 
+      const rest = !wsUp && dash && !fixed ? await pollDashRest() : false
+      const dashLike = wsUp || rest
+
       const targets = []
       for (const e of engines.values()) {
-        if (!wsUp || (e.pinned && !e.wsManaged)) {
+        if (!dashLike || (e.pinned && !e.dashManaged)) {
           targets.push(e)
         }
       }
@@ -666,8 +896,9 @@ function startMonitor({
         )
       }
 
-      if (!dash || fixed) markReady()
-      report()
+      if (rest || !dash || fixed) markReady()
+      // An in-flight poll can outlive stop(); never report after it.
+      if (!stopped) report()
     } finally {
       polling = false
     }
@@ -702,6 +933,9 @@ function startMonitor({
     engines,
     ready: () => firstReady,
     report,
+    addAccountKey(key) {
+      if (typeof key === "string" && key) accountKeys.add(key)
+    },
     stop() {
       stopped = true
       clearTimeout(readyTimer)
@@ -713,6 +947,7 @@ function startMonitor({
       wsUp = false
       markReady()
       retract("monitor stopped; load reports retracted")
+      clearTags()
     },
   }
 }
@@ -743,6 +978,7 @@ export const SparkdashPlugin = async (input, options) => {
     staleWsMs: positiveMs(opts.staleWsMs, DEFAULT_STALE_WS_MS),
     refreshMs: positiveMs(opts.refreshMs, DEFAULT_REFRESH_MS),
   }
+  const concurrency = positiveInt(opts.concurrency, DEFAULT_CONCURRENCY)
 
   // Engines pinned in options: {"engines": [{"url": ..., "apiKey": ...} | "http://..."]}
   const pinnedEngines = []
@@ -761,15 +997,29 @@ export const SparkdashPlugin = async (input, options) => {
     log("engines pinned in options:", pinnedEngines.map((e) => e.base).join(", "))
   }
 
-  // The GUI switch (auth.options): evaluated live so toggling it takes effect immediately.
-  const isLoadEnabled = () => input.magpie?.options?.(PROVIDER)?.report_load !== false
+  // The GUI switches (auth.options): evaluated live so toggling takes effect at once.
+  const providerOptions = () => input.magpie?.options?.(PROVIDER) ?? {}
+  const isLoadEnabled = () => providerOptions().report_load !== false
+  const isHonestLoad = () => providerOptions().honest_load === true
+  const isQueueTag = () => providerOptions().queue_tag !== false
+
+  // The account magpie names for this request's scope, when it does: load
+  // reports then carry it, so two signed-in dashes don't overwrite each other.
+  const accountKeyOf = () => {
+    try {
+      const key = input.magpie?.account?.(PROVIDER)
+      return typeof key === "string" && key ? key : null
+    } catch {
+      return null
+    }
+  }
 
   // One monitor per dash address (or "__pinned__" for pinned-only mode) so
   // multiple signed-in sparkDash accounts don't stop/recreate each other.
   const monitors = new Map()
   let rrCursor = 0
 
-  const ensureMonitor = (auth) => {
+  const ensureMonitor = (auth, accountKey = null) => {
     const authDashParsed = parseDashInput(auth?.metadata?.dash)
     const dash = optsDashParsed?.url ?? authDashParsed?.url ?? null
     const dashToken = optsDashToken ??
@@ -781,22 +1031,24 @@ export const SparkdashPlugin = async (input, options) => {
 
     if (!dash && pinnedEngines.length === 0) return null
     const key = dash ?? "__pinned__"
-    const existing = monitors.get(key)
-    if (existing) {
-      existing.report()
-      return existing
+    let monitor = monitors.get(key)
+    if (!monitor) {
+      monitor = startMonitor({
+        dash,
+        dashToken,
+        provider: PROVIDER,
+        input,
+        engines: pinnedEngines,
+        defaultApiKey,
+        isLoadEnabled,
+        isHonestLoad,
+        isQueueTag,
+        timings,
+      })
+      monitors.set(key, monitor)
     }
-    const monitor = startMonitor({
-      dash,
-      dashToken,
-      provider: PROVIDER,
-      input,
-      engines: pinnedEngines,
-      defaultApiKey,
-      isLoadEnabled,
-      timings,
-    })
-    monitors.set(key, monitor)
+    if (accountKey) monitor.addAccountKey(accountKey)
+    monitor.report()
     return monitor
   }
 
@@ -807,10 +1059,40 @@ export const SparkdashPlugin = async (input, options) => {
     return out
   }
 
+  const backendLabel = (e) => {
+    const raw = String(e?.backend ?? e?.ownedBy ?? "").trim()
+    if (!raw) return "sparkDash"
+    const known = {
+      vllm: "vLLM",
+      sglang: "SGLang",
+      tensorfold: "TensorFold",
+      "llama.cpp": "llama.cpp",
+      lmstudio: "LM Studio",
+      "lm-studio": "LM Studio",
+      ollama: "Ollama",
+      pico: "Pico",
+      ignis: "ignis",
+      infernix: "infernix",
+      ds4: "ds4",
+      exl3: "EXL3",
+      freetoken: "FreeToken",
+      radiance: "Radiance",
+      strata: "Strata",
+      flare: "Flare",
+      locals: "Locals",
+      splash: "Splash",
+      "llama-swap": "llama-swap",
+      maya: "Maya",
+    }
+    const label = known[raw.toLowerCase()]
+    if (label) return label
+    return raw.charAt(0).toUpperCase() + raw.slice(1)
+  }
+
   const modelEntry = (e, modelId) => {
     const meta = e.modelMeta(modelId)
     return {
-      name: `${modelId} (local · sparkDash)`,
+      name: `${modelId} (local · ${backendLabel(e)})`,
       limit: { context: e.context ?? 131_072, output: 32_000 },
       reasoning: meta.reasoning,
       tool_call: meta.toolCall,
@@ -824,14 +1106,16 @@ export const SparkdashPlugin = async (input, options) => {
       ...(ICON ? { icon: ICON } : {}),
       // One request at a time per engine is the engine's own admission;
       // magpie's concurrency here only spaces agents' asks before that.
-      maxConcurrency: 4,
+      // Raise it with the "concurrency" option when several engines serve
+      // the same model or agents queue behind it.
+      maxConcurrency: concurrency,
       // magpie's own switches, as the provider editor's Plugin options
       // (OpenCode never reads them)
       options: [
         {
           key: "report_load",
           label: "Report queue depth as load",
-          description: "When on, each engine's waiting-request count is reported to magpie as the model's load, so Busy models last sends requests elsewhere while the engine is queueing. Off: the plugin is a plain provider and magpie always routes to it as listed.",
+          description: "When on, each engine's waiting-request count is reported to magpie as the model's load (100 plus 25 per waiting request, so the routing trace shows the depth), so Busy models last sends requests elsewhere while the engine is queueing. Off: the plugin is a plain provider and magpie always routes to it as listed.",
           labels: {
             zh: "将队列深度上报为负载",
             "zh-TW": "回報佇列深度為負載",
@@ -839,10 +1123,46 @@ export const SparkdashPlugin = async (input, options) => {
             de: "Warteschlange als Last melden",
           },
           descriptions: {
-            zh: "开启后，每台引擎的等待请求数会作为模型负载上报给 magpie，引擎排队时「忙碌模型靠后」会把请求发往别处。关闭后本插件只是普通供应商，magpie 始终按列表路由。",
-            "zh-TW": "開啟後，每台引擎的等待請求數會作為模型負載回報給 magpie，引擎排隊時「忙碌模型靠後」會把請求發往別處。關閉後本外掛只是普通供應商，magpie 始終按列表路由。",
-            ja: "オンにすると、各エンジンの待ちリクエスト数がモデルの負荷として magpie に報告され、エンジンがキューイングしている間「Busy models last」が他の候補へ振り分けます。オフでは普通のプロバイダーとして動作します。",
-            de: "Ist dies an, wird die Zahl wartender Anfragen jeder Engine als Last des Modells an magpie gemeldet, sodass „Busy models last“ Anfragen bei Warteschlangen umleitet. Aus: das Plugin ist ein gewöhnlicher Anbieter.",
+            zh: "开启后，每台引擎的等待请求数会作为模型负载上报给 magpie（100 加上每个等待请求 25，路由轨迹能看到深度），引擎排队时「忙碌模型靠后」会把请求发往别处。关闭后本插件只是普通供应商，magpie 始终按列表路由。",
+            "zh-TW": "開啟後，每台引擎的等待請求數會作為模型負載回報給 magpie（100 加上每個等待請求 25，路由軌跡能看到深度），引擎排隊時「忙碌模型靠後」會把請求發往別處。關閉後本外掛只是普通供應商，magpie 始終按列表路由。",
+            ja: "オンにすると、各エンジンの待ちリクエスト数がモデルの負荷として magpie に報告され（待ち 1 件につき 25 を加算、ルーティング痕跡に深さが表示されます）、エンジンがキューイングしている間「Busy models last」が他の候補へ振り分けます。オフでは普通のプロバイダーとして動作します。",
+            de: "Ist dies an, wird die Zahl wartender Anfragen jeder Engine als Last des Modells an magpie gemeldet (100 plus 25 je wartender Anfrage, damit die Routing-Spur die Tiefe zeigt), sodass „Busy models last“ Anfragen bei Warteschlangen umleitet. Aus: das Plugin ist ein gewöhnlicher Anbieter.",
+          },
+          default: true,
+        },
+        {
+          key: "honest_load",
+          label: "Lane-based load (all slots, not just the queue)",
+          description: "When on, load is the share of the engine's serving lanes in use — 100 × (running + waiting) ÷ total lanes, when the dash reports them — so a full-but-not-queueing engine reads up to 100 and a queue pushes past it. When off (default), load is 0 while the queue is empty and 100 + 25 per waiting request once it isn't.",
+          labels: {
+            zh: "按并发道计算负载",
+            "zh-TW": "按併發道計算負載",
+            ja: "レーンによる負荷（キューだけでなく全スロット）",
+            de: "Last aus Lanes (alle Slots, nicht nur die Warteschlange)",
+          },
+          descriptions: {
+            zh: "开启后，负载按引擎并发道的使用比例计算——100 ×（运行中 + 等待）÷ 总道数（需要 dash 上报）——满载但未排队时读到 100 以内，排队则超过它。默认关闭：队列空时负载为 0，一旦排队则为 100 + 每个等待请求 25。",
+            "zh-TW": "開啟後，負載按引擎併發道的使用比例計算——100 ×（執行中 + 等待）÷ 總道數（需要 dash 回報）——滿載但未排隊時讀到 100 以內，排隊則超過它。預設關閉：佇列空時負載為 0，一旦排隊則為 100 + 每個等待請求 25。",
+            ja: "オンにすると、負荷はエンジンのサービスレーンの使用割合（100 ×（実行中 + 待ち）÷ 総レーン数、dash が報告する場合）となり、満杯でもキューなしのエンジンは 100 まで、キューはそれを超えます。デフォルトのオフでは、キューが空の間は 0、空でない間は待ち 1 件につき 25 を加算します。",
+            de: "An: die Last ist der Anteil der belegten Lanes der Engine — 100 × (laufend + wartend) ÷ Lanes gesamt, wenn der Dash sie meldet — eine volle, aber nicht wartende Engine liest bis 100, eine Warteschlange darüber. Aus (Standard): 0, solange die Warteschlange leer ist, sonst 100 + 25 je wartender Anfrage.",
+          },
+          default: false,
+        },
+        {
+          key: "queue_tag",
+          label: "Show queue state as a model tag",
+          description: "When on, each model carries a live tag in magpie's model pickers: the engine count once several serve it (2×), and the queue depth (queue 3) once every engine serving it is queueing. Off: no tags are set.",
+          labels: {
+            zh: "将队列状态显示为模型标签",
+            "zh-TW": "將佇列狀態顯示為模型標籤",
+            ja: "キュー状態をモデルタグとして表示",
+            de: "Warteschlangenstatus als Modell-Tag",
+          },
+          descriptions: {
+            zh: "开启后，每个模型在 magpie 的模型选择器里带一个实时标签：多台引擎服务时显示数量（2×），所有引擎都在排队时显示队列深度（queue 3）。关闭后不设置标签。",
+            "zh-TW": "開啟後，每個模型在 magpie 的模型選擇器裡帶一個即時標籤：多台引擎服務時顯示數量（2×），所有引擎都在排隊時顯示佇列深度（queue 3）。關閉後不設定標籤。",
+            ja: "オンにすると、magpie のモデル選択画面で各モデルにライブタグが付きます：複数エンジンが担当すればその数（2×）、担当エンジン全部がキューイング中ならキューの深さ（queue 3）。オフではタグを付けません。",
+            de: "An: jedes Modell trägt in magpies Modellauswahl einen Live-Tag — die Zahl der Engines, wenn mehrere dienen (2×), und die Tiefe der Warteschlange (queue 3), sobald jede dienende Engine wartet. Aus: keine Tags.",
           },
           default: true,
         },
@@ -913,7 +1233,7 @@ export const SparkdashPlugin = async (input, options) => {
       ],
       async loader(getAuth) {
         const auth = await getAuth().catch(() => null)
-        const m = ensureMonitor(auth)
+        const m = ensureMonitor(auth, accountKeyOf())
         if (!m) return {}
         return {
           baseURL: enginesBase(m),
@@ -949,6 +1269,20 @@ export const SparkdashPlugin = async (input, options) => {
           },
         }
       },
+      // magpie's own hook: the provider's status line on the quota card.
+      async usage(getAuth) {
+        const auth = await getAuth().catch(() => null)
+        const m = ensureMonitor(auth, accountKeyOf())
+        const list = m ? [...m.engines.values()] : []
+        const online = list.filter((e) => e.seen && e.available).length
+        const waiting = list.reduce((n, e) => n + (typeof e.waiting === "number" ? e.waiting : 0), 0)
+        return {
+          plan: online
+            ? `${online} engine${online > 1 ? "s" : ""} online${waiting ? ` · ${waiting} queued` : ""}`
+            : "no engine reachable",
+          windows: [],
+        }
+      },
     },
 
     config: async (cfg) => {
@@ -974,7 +1308,7 @@ export const SparkdashPlugin = async (input, options) => {
     provider: {
       id: PROVIDER,
       async models(provider, { auth } = {}) {
-        const m = ensureMonitor(auth)
+        const m = ensureMonitor(auth, accountKeyOf())
         if (m) {
           // Wait briefly for the first snapshot / initial pinned poll.
           await m.ready()
@@ -986,7 +1320,13 @@ export const SparkdashPlugin = async (input, options) => {
             out[id] = { ...modelEntry(e, id), id }
           }
         }
-        return Object.keys(out).length ? out : provider.models
+        if (Object.keys(out).length) return out
+        // Nothing reachable: keep magpie's last list, and say why.
+        const list = { ...(provider.models ?? {}) }
+        list[Symbol.for("magpie.fellBack")] = true
+        list[Symbol.for("magpie.fellBackWhy")] =
+          "no sparkDash engine is reachable right now; magpie keeps the models it had. Sign in to a dash that reports one, or pin the engines in the plugin options."
+        return list
       },
     },
 
@@ -1031,18 +1371,24 @@ export const SparkdashPlugin = async (input, options) => {
     }
     if (candidates.length === 0) return null
 
-    // Primary sort: fewest waiting requests; secondary: fewest running requests.
+    // Primary sort: fewest waiting requests; secondary: fewest running;
+    // tertiary: most serving lanes (an engine with more lanes takes the tie);
+    // then round-robin.
     let bestWaiting = Infinity
     let bestRunning = Infinity
+    let bestLanes = -1
     let tied = []
     for (const e of candidates) {
       const w = e.waiting ?? 0
       const r = e.running ?? 0
-      if (w < bestWaiting || (w === bestWaiting && r < bestRunning)) {
+      const lanes = e.slotsTotal ?? 0
+      if (w < bestWaiting || (w === bestWaiting && r < bestRunning) ||
+          (w === bestWaiting && r === bestRunning && lanes > bestLanes)) {
         bestWaiting = w
         bestRunning = r
+        bestLanes = lanes
         tied = [e]
-      } else if (w === bestWaiting && r === bestRunning) {
+      } else if (w === bestWaiting && r === bestRunning && lanes === bestLanes) {
         tied.push(e)
       }
     }
@@ -1054,3 +1400,13 @@ export const SparkdashPlugin = async (input, options) => {
 }
 
 export default { id: "magpie-sparkdash", server: SparkdashPlugin }
+
+// Pure helpers for the smoke test (an object, never called as a plugin).
+export const _internal = {
+  queueLoadOf,
+  honestLoadOf,
+  staleThresholdOf,
+  tagOf,
+  parseDashInput,
+  normalizeEngineBase,
+}
