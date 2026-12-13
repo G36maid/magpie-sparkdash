@@ -1,10 +1,10 @@
 {
   "name": "magpie-sparkdash",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "scripts": {
-    "test": "node test/smoke.mjs"
+    "test": "node --test test/ && node test/smoke.mjs"
   },
-  "description": "magpie plugin provider fed by sparkDash: give it your sparkDash URL and it serves every model your DGX Spark fleet's engines expose, with each engine's live queue depth reported as model load (100 + 25 per waiting request, or lane-based) — so magpie's Busy-models-last routing detours to the cloud while an engine is queueing and comes back the moment it is free — plus live queue tags in the model pickers and a fleet status card. Everything else is discovered from sparkDash itself (units, engine ports, models, backends, context lengths); the dash's REST snapshot is the websocket's fallback, per-engine /health the last resort.",
+  "description": "magpie plugin provider fed by sparkDash: sign in with your sparkDash URL and, when the engines aren't reachable at the addresses it reports, the engine's real URL — one account per engine, magpie routes among them like two OpenAI sign-ins. Each account reports its engine's live queue depth as the model's load (its own /health first, else the dash's row matched by address or model set), so Busy-models-last detours to the cloud while the engine queues. The plugin never picks an engine: requests go to the account's URL, unconditionally. Sign-in validates everything (dash health, engine reachability, dash-engine association); dash-only and engine-only accounts remain as fallbacks.",
   "type": "module",
   "main": "./index.mjs",
   "license": "MIT",
