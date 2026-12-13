@@ -310,6 +310,25 @@ npm test        # node --test test/ + test/smoke.mjs — 36 per-case checks
                 #   plus the 23-check end-to-end smoke run
 ```
 
+## Trying changes locally
+
+A folder install loads the code where it is — nothing is copied:
+
+```bash
+magpie plugin add /path/to/magpie-sparkdash     # the path is the plugin's id
+magpie plugin login magpie-sparkdash           # the two-field form
+magpie provider test sparkdash                 # one chat through the plugin
+```
+
+- A plugin added from a **path** is removed by that **path**, not by name:
+  `magpie plugin remove /path/to/magpie-sparkdash`
+- The **desktop app** loads folder code at startup and on toggle: after
+  editing, turn the plugin off and on (Plugins → Installed) — or fully quit
+  the app (the menu-bar icon keeps it running when the window closes) and
+  reopen it. Terminal commands always load the folder as it is now.
+- Sign-ins survive plugin removal (they live in `plugin-auth.json`); signing
+  in again with the same dash host replaces the account in place.
+
 ## Sources
 
 - [MiaAI-Lab/sparkDash](https://github.com/MiaAI-Lab/sparkDash) — the

@@ -22,7 +22,7 @@
     "README.md",
     "LICENSE",
     "icon.png",
-    "test/smoke.mjs"
+    "test/"
   ],
   "magpie": {
     "name": "magpie-sparkdash",

@@ -1,5 +1,9 @@
-// Smoke test: no dependencies, runs against in-process mock servers.
+// End-to-end smoke run: no dependencies, one process, in-process mocks.
 //   node test/smoke.mjs
+//
+// The per-case suite (one test per discussed case, node:test) lives in
+// test/*.test.mjs with the shared mocks in test/helpers.mjs; this file is
+// the single full-pipeline walk that catches wiring between them.
 //
 // It stands up OpenAI-compatible engines and sparkDash dashes (a /api/health
 // + hand-rolled /ws that pushes a snapshot, and a ws-less one that answers
