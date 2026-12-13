@@ -68,7 +68,6 @@ const DEFAULT_DISCOVER_WAIT_MS = 5_000  // a listing waits this long for initial
 const DEFAULT_HEARTBEAT_MS = 120_000    // resend load before magpie's 5-minute TTL
 const DEFAULT_STALE_WS_MS = 20_000      // 1 Hz snapshots; 20s silence => half-open ws
 const DEFAULT_REFRESH_MS = 6 * 60 * 60 * 1000
-const DEFAULT_CONCURRENCY = 4
 const LOAD_STEP = 25                    // load points per waiting request past 100
 const LOAD_CAP = 9_999                  // below magpie's own 10000 sanity cap
 const TAG_MAX = 16                      // magpie trims tags at 16 characters
@@ -129,17 +128,36 @@ const staleThresholdOf = (staleWsMs, refreshIntervalMs) =>
       : 0,
   )
 
-// The live model tag: engine count once there are several, and the deepest
-// queue once every engine serving the model is queueing.
+// Queue depth of an engine: its own /health gauge when it publishes one
+// (TensorFold), else the dash row matched to it. Plain objects (tests) carry
+// plain fields.
+const depthOf = (e) => {
+  const d = typeof e?.queueDepth === "function" ? e.queueDepth() : e?.waiting
+  return typeof d === "number" && d > 0 ? d : 0
+}
+const runningOf = (e) => {
+  const r = typeof e?.effectiveRunning === "function" ? e.effectiveRunning() : e?.running
+  return typeof r === "number" && r > 0 ? r : 0
+}
+const slotsOf = (e) => {
+  const s = typeof e?.effectiveSlots === "function" ? e.effectiveSlots() : e?.slotsTotal
+  return typeof s === "number" && s > 0 ? s : 0
+}
+
+// The live model tag: engine count once there are several, the lanes in use
+// while anything is running (6/8), and the deepest queue once every engine
+// serving the model is queueing — queue depth outranks lanes in the budget.
 const tagOf = (engines) => {
   const list = Array.isArray(engines) ? engines.filter(Boolean) : []
   if (!list.length) return ""
   const parts = []
   if (list.length > 1) parts.push(`${list.length}×`)
-  const queued = list.filter((e) => (e?.waiting ?? 0) > 0)
-  if (queued.length === list.length) {
-    const depth = Math.max(...list.map((e) => e?.waiting ?? 0))
-    parts.push(`queue ${depth}`)
+  if (list.every((e) => depthOf(e) > 0)) {
+    parts.push(`queue ${Math.max(...list.map(depthOf))}`)
+  } else {
+    const lanes = list.reduce((n, e) => n + slotsOf(e), 0)
+    const used = list.reduce((n, e) => n + runningOf(e), 0)
+    if (lanes > 0 && (used > 0 || list.some((e) => depthOf(e) > 0))) parts.push(`${used}/${lanes}`)
   }
   return parts.join(" · ").slice(0, TAG_MAX)
 }
@@ -227,6 +245,164 @@ function parseModelFromJson(text) {
   }
 }
 
+// Match a pinned engine (an account's engine URL) to the dash's rows: its own
+// address first (host:port), then the model set it serves — an exact model
+// set beats a partial overlap, and several equally good rows stay (their
+// queues aggregate to the min upstream). Zero matches means the dash cannot
+// be this engine's sensor.
+const matchRowsForEngine = (engineBase, engineModels, rows) => {
+  const exact = rows.filter((r) => r.base === engineBase)
+  if (exact.length) return exact
+  const ids = Array.isArray(engineModels) ? engineModels.filter(Boolean) : []
+  if (!ids.length) return []
+  const wanted = new Set(ids)
+  const candidates = rows.filter((r) => (r.modelIds ?? []).some((m) => wanted.has(m)))
+  if (!candidates.length) return []
+  const sameSet = candidates.filter(
+    (r) => r.modelIds.length === wanted.size && r.modelIds.every((m) => wanted.has(m)),
+  )
+  if (sameSet.length) return sameSet
+  const overlap = (r) => r.modelIds.filter((m) => wanted.has(m)).length
+  let best = 0
+  for (const r of candidates) best = Math.max(best, overlap(r))
+  return candidates.filter((r) => overlap(r) === best)
+}
+
+// Resolve an engine's reachable HTTP host from a sparkDash unit snapshot:
+// local units run on the sparkDash host itself; remote units expose lanIp.
+// A remote unit without a lanIp has no address to derive — no engine.
+const unitEngineBase = (spark, port, dashParsed) => {
+  const proto = dashParsed?.protocol ?? "http:"
+  const remote = !spark?.isLocal
+  const lanIp = typeof spark?.lanIp === "string" ? spark.lanIp.trim() : ""
+  const rawHost = remote ? lanIp : (dashParsed?.hostname ?? "")
+  if (!rawHost) return null
+  const hostPort = formatHostPort(rawHost, port)
+  return hostPort ? `${proto}//${hostPort}` : null
+}
+
+// Aggregate a set of spark snapshot entries into engine rows keyed by base
+// URL, so a worker unit reporting available: false on a shared port cannot
+// clobber the head unit's available: true reading. Workers never carry
+// engines (the registry keeps them from LLM monitoring; a stray row on one
+// must not become a second engine).
+const aggregateRows = (sparkEntries, dashParsed) => {
+  const observed = new Map() // base -> { available, waiting, running, slotsTotal, modelIds, context, backend, unitId }
+  for (const s of sparkEntries) {
+    if (!s?.online) continue
+    if (s.role === "worker" || s.workerHeadId) continue
+    const ports = new Set([...(s.llmPorts ?? []), ...(s.llmApiKeyPorts ?? [])])
+    const metrics = Array.isArray(s.metrics?.llm) ? s.metrics.llm : []
+    for (const port of ports) {
+      const m = metrics.find((x) => x?.port === port)
+      if (!m) continue
+      const base = unitEngineBase(s, port, dashParsed)
+      if (!base) continue
+      const mIds = []
+      if (typeof m.modelId === "string" && m.modelId.trim()) mIds.push(m.modelId.trim())
+      if (Array.isArray(m.models)) {
+        for (const id of m.models) {
+          if (typeof id === "string" && id.trim() && !mIds.includes(id.trim())) {
+            mIds.push(id.trim())
+          }
+        }
+      }
+      const waiting = typeof m.requestsWaiting === "number" && Number.isFinite(m.requestsWaiting)
+        ? m.requestsWaiting
+        : null
+      const running = typeof m.requestsRunning === "number" && Number.isFinite(m.requestsRunning)
+        ? m.requestsRunning
+        : (typeof m.slotsActive === "number" && Number.isFinite(m.slotsActive) ? m.slotsActive : null)
+      const slotsTotal = typeof m.slotsTotal === "number" && Number.isFinite(m.slotsTotal)
+        ? m.slotsTotal
+        : null
+      const context = typeof m.contextLength === "number" && m.contextLength > 0
+        ? m.contextLength
+        : null
+      const backend = typeof m.backend === "string" && m.backend.trim()
+        ? m.backend.trim()
+        : null
+
+      const prev = observed.get(base)
+      if (!prev || (!prev.available && m.available)) {
+        observed.set(base, {
+          base,
+          available: Boolean(m.available),
+          waiting,
+          running,
+          slotsTotal,
+          modelIds: mIds,
+          context,
+          backend,
+          unitId: s.id,
+        })
+      } else if (prev.available && m.available) {
+        // Both units claim available on the same base: keep conservative waiting
+        if (waiting !== null && (prev.waiting === null || waiting > prev.waiting)) {
+          prev.waiting = waiting
+        }
+        if (running !== null && (prev.running === null || running > prev.running)) {
+          prev.running = running
+        }
+        if (slotsTotal !== null && (prev.slotsTotal === null || slotsTotal < prev.slotsTotal)) {
+          prev.slotsTotal = slotsTotal
+        }
+        for (const id of mIds) {
+          if (!prev.modelIds.includes(id)) prev.modelIds.push(id)
+        }
+        if (context !== null && prev.context === null) prev.context = context
+        if (backend && !prev.backend) prev.backend = backend
+      }
+    }
+  }
+  return observed
+}
+
+// The dash's fleet as spark entries, over REST — the same endpoints the
+// websocket's fallback uses. Returns null when the dash doesn't answer REST
+// (an older dash, or a proxy that only passes /ws): the caller then skips
+// whatever it wanted to check rather than failing on missing evidence.
+async function fetchDashSparks(dashUrl, token, timeoutMs = DEFAULT_FETCH_TIMEOUT_MS) {
+  const headers = token ? { authorization: `Bearer ${token}` } : undefined
+  let list = null
+  try {
+    list = await fetchJson(`${dashUrl}/api/sparks`, { timeoutMs, headers })
+  } catch {
+    return null
+  }
+  const cfgs = Array.isArray(list?.sparks) ? list.sparks : []
+  const sparks = []
+  await Promise.allSettled(cfgs.map(async (cfg) => {
+    const id = typeof cfg?.id === "string" ? cfg.id.trim() : ""
+    if (!id) return
+    try {
+      const snap = await fetchJson(`${dashUrl}/api/sparks/${encodeURIComponent(id)}/metrics`, {
+        timeoutMs,
+        headers,
+      })
+      if (snap && typeof snap === "object") sparks.push(snap)
+    } catch { /* unit without a monitor (404), or away */ }
+  }))
+  return sparks
+}
+
+// Is an engine reachable from here? A 401 still counts: the engine answered,
+// it just wants its key.
+async function engineReachable(base, apiKey, timeoutMs = DEFAULT_FETCH_TIMEOUT_MS) {
+  try {
+    const r = await fetch(`${base}/v1/models`, {
+      signal: AbortSignal.timeout(timeoutMs),
+      ...(apiKey ? { headers: { authorization: `Bearer ${apiKey}` } } : {}),
+    })
+    if (r.status === 401) return true
+    if (!r.ok) return false
+    const body = await r.json().catch(() => null)
+    return Array.isArray(body?.data) && body.data.length > 0
+  } catch {
+    return false
+  }
+}
+
 // ---- one engine ---------------------------------------------------------
 
 class Engine {
@@ -238,9 +414,12 @@ class Engine {
     this.models = new Map()             // modelId -> { reasoning, toolCall }
     this.modelId = null                 // primary model id
     this.context = null
-    this.waiting = null                 // queue depth, last known (number | null)
-    this.running = null                 // active requests / connections (number | null)
-    this.slotsTotal = null              // serving lanes, when the dash reports them
+    this.waiting = null                 // queue depth from the engine's own /health (number | null)
+    this.running = null                 // active requests from the engine's own /health (number | null)
+    this.slotsTotal = null              // serving lanes from the engine's own /health (number | null)
+    this.waitingDash = null             // queue depth from the dash row matched to this engine
+    this.runningDash = null             // active requests from the dash row matched to this engine
+    this.slotsDash = null               // serving lanes from the dash row matched to this engine
     this.available = false
     this.seen = false                   // has at least one known model id
     this.capsLoaded = false             // /v1/models capabilities fetched for current models
@@ -253,6 +432,18 @@ class Engine {
 
   _headers() {
     return this.apiKey ? { authorization: `Bearer ${this.apiKey}` } : undefined
+  }
+
+  // The engine's own /health wins (the account is this engine — its gauge is
+  // the precise one); the dash row matched by address or model set follows.
+  queueDepth() {
+    return typeof this.waiting === "number" ? this.waiting : this.waitingDash
+  }
+  effectiveRunning() {
+    return typeof this.running === "number" ? this.running : this.runningDash
+  }
+  effectiveSlots() {
+    return typeof this.slotsTotal === "number" ? this.slotsTotal : this.slotsDash
   }
 
   hasModel(id) {
@@ -448,6 +639,7 @@ function startMonitor({
   let wsUp = false
   let wsOpenedAt = 0
   let lastSnapshotAt = 0
+  let lastRows = []                    // the last aggregated dash rows, for re-association
   let refreshIntervalMs = 0
   let wsDownLogged = false
   let currentRetryMs = retryMs
@@ -552,10 +744,11 @@ function startMonitor({
     const modelEngines = new Map() // modelId -> Engine[]
     const honest = isHonestLoad()
     for (const e of engines.values()) {
-      if (!e.seen || !e.available || typeof e.waiting !== "number") continue
+      const depth = e.queueDepth()
+      if (!e.seen || !e.available || typeof depth !== "number") continue
       const load = honest
-        ? (honestLoadOf(e.running, e.waiting, e.slotsTotal) ?? queueLoadOf(e.waiting))
-        : queueLoadOf(e.waiting)
+        ? (honestLoadOf(e.effectiveRunning(), depth, e.effectiveSlots()) ?? queueLoadOf(depth))
+        : queueLoadOf(depth)
       for (const modelId of e.modelIds()) {
         // Multiple engines serving the same model: free if at least one has an empty queue.
         activeLoads[modelId] = activeLoads[modelId] === undefined
@@ -608,88 +801,11 @@ function startMonitor({
     reportTags(modelEngines)
   }
 
-  // Resolve the engine's reachable HTTP host from a sparkDash unit snapshot:
-  // local units run on the sparkDash host itself; remote units expose lanIp.
-  const unitEngineBase = (spark, port) => {
-    const proto = dashParsed?.protocol ?? "http:"
-    const rawHost = !spark?.isLocal && typeof spark?.lanIp === "string" && spark.lanIp.trim()
-      ? spark.lanIp.trim()
-      : dashParsed?.hostname
-    const hostPort = formatHostPort(rawHost, port)
-    return hostPort ? `${proto}//${hostPort}` : null
-  }
-
   // Apply a set of spark snapshot entries (from the websocket envelope or the
-  // REST fallback) to the engine map.
+  // REST fallback) to the engine map: create and refresh engines, then match
+  // the dash's rows to any pinned engine.
   const applySnapshots = (sparkEntries) => {
-    // Aggregate per base URL first so a worker unit reporting available: false
-    // on a shared port cannot clobber the head unit's available: true reading.
-    const observed = new Map() // base -> { available, waiting, running, slotsTotal, modelIds, context, backend, unitId }
-    for (const s of sparkEntries) {
-      if (!s?.online) continue
-      const ports = new Set([...(s.llmPorts ?? []), ...(s.llmApiKeyPorts ?? [])])
-      const metrics = Array.isArray(s.metrics?.llm) ? s.metrics.llm : []
-      for (const port of ports) {
-        const m = metrics.find((x) => x?.port === port)
-        if (!m) continue
-        const base = unitEngineBase(s, port)
-        if (!base) continue
-        const mIds = []
-        if (typeof m.modelId === "string" && m.modelId.trim()) mIds.push(m.modelId.trim())
-        if (Array.isArray(m.models)) {
-          for (const id of m.models) {
-            if (typeof id === "string" && id.trim() && !mIds.includes(id.trim())) {
-              mIds.push(id.trim())
-            }
-          }
-        }
-        const waiting = typeof m.requestsWaiting === "number" && Number.isFinite(m.requestsWaiting)
-          ? m.requestsWaiting
-          : null
-        const running = typeof m.requestsRunning === "number" && Number.isFinite(m.requestsRunning)
-          ? m.requestsRunning
-          : (typeof m.slotsActive === "number" && Number.isFinite(m.slotsActive) ? m.slotsActive : null)
-        const slotsTotal = typeof m.slotsTotal === "number" && Number.isFinite(m.slotsTotal)
-          ? m.slotsTotal
-          : null
-        const context = typeof m.contextLength === "number" && m.contextLength > 0
-          ? m.contextLength
-          : null
-        const backend = typeof m.backend === "string" && m.backend.trim()
-          ? m.backend.trim()
-          : null
-
-        const prev = observed.get(base)
-        if (!prev || (!prev.available && m.available)) {
-          observed.set(base, {
-            available: Boolean(m.available),
-            waiting,
-            running,
-            slotsTotal,
-            modelIds: mIds,
-            context,
-            backend,
-            unitId: s.id,
-          })
-        } else if (prev.available && m.available) {
-          // Both units claim available on the same base: keep conservative waiting
-          if (waiting !== null && (prev.waiting === null || waiting > prev.waiting)) {
-            prev.waiting = waiting
-          }
-          if (running !== null && (prev.running === null || running > prev.running)) {
-            prev.running = running
-          }
-          if (slotsTotal !== null && (prev.slotsTotal === null || slotsTotal < prev.slotsTotal)) {
-            prev.slotsTotal = slotsTotal
-          }
-          for (const id of mIds) {
-            if (!prev.modelIds.includes(id)) prev.modelIds.push(id)
-          }
-          if (context !== null && prev.context === null) prev.context = context
-          if (backend && !prev.backend) prev.backend = backend
-        }
-      }
-    }
+    const observed = aggregateRows(sparkEntries, dashParsed)
 
     const discoverPromises = []
     for (const [base, info] of observed) {
@@ -722,7 +838,7 @@ function startMonitor({
           // capabilities (and model id if the first snapshot omitted it).
           discoverPromises.push(
             e.discover().then((ok) => {
-              if (ok && !stopped) report()
+              if (ok && !stopped) { associatePinned(); report() }
             }).catch(() => {}),
           )
         }
@@ -741,10 +857,41 @@ function startMonitor({
         e.available = false
         e.waiting = null
         e.running = null
+        e.waitingDash = null
+        e.runningDash = null
+        e.slotsDash = null
       }
     }
 
+    lastRows = [...observed.values()]
+    associatePinned()
+
     return discoverPromises
+  }
+
+  // Pinned engines (an account's engine URL, or engines pinned in options)
+  // are not created from the snapshot — they get the dash row matched to them
+  // instead: their own address first, then the model set they serve. Re-run
+  // from the last rows whenever discovery completes, so a snapshot that
+  // arrived before the engine's model list was known still lands.
+  const associatePinned = () => {
+    for (const e of engines.values()) {
+      if (!e.pinned) continue
+      const matched = matchRowsForEngine(e.base, e.modelIds(), lastRows)
+      if (!matched.length) {
+        e.waitingDash = null
+        e.runningDash = null
+        e.slotsDash = null
+        continue
+      }
+      const waits = matched.map((r) => r.waiting).filter((w) => typeof w === "number")
+      e.waitingDash = waits.length ? Math.min(...waits) : null
+      const runs = matched.map((r) => r.running).filter((x) => typeof x === "number")
+      e.runningDash = runs.length ? Math.max(...runs) : null
+      const lanes = matched.map((r) => r.slotsTotal).filter((x) => typeof x === "number")
+      e.slotsDash = lanes.length ? Math.max(...lanes) : null
+      if (!e.backend && matched[0].backend) e.backend = matched[0].backend
+    }
   }
 
   // sparkDash /ws: { type: "snapshot", sparks: [ ... ], refreshInterval? }
@@ -755,7 +902,10 @@ function startMonitor({
       refreshIntervalMs = data.refreshInterval
     }
     const discoverPromises = applySnapshots(data.sparks)
-    markReady()
+    // For a fleet monitor the snapshot itself lists the engines (ready);
+    // for a pinned-engine account it doesn't — readiness waits for the poll
+    // that discovers the account's engine.
+    if (!fixed) markReady()
     report()
     return discoverPromises
   }
@@ -822,29 +972,8 @@ function startMonitor({
   // this carries every backend's queue depth, model set and lanes.
   const pollDashRest = async () => {
     if (!dash || wsUp) return false
-    let list = null
-    try {
-      list = await fetchJson(`${dash}/api/sparks`, {
-        timeoutMs: fetchTimeoutMs,
-        headers: dashHeaders(),
-      })
-    } catch {
-      return false
-    }
-    const cfgs = Array.isArray(list?.sparks) ? list.sparks : []
-    const snaps = []
-    await Promise.allSettled(cfgs.map(async (cfg) => {
-      const id = typeof cfg?.id === "string" ? cfg.id.trim() : ""
-      if (!id) return
-      try {
-        const snap = await fetchJson(`${dash}/api/sparks/${encodeURIComponent(id)}/metrics`, {
-          timeoutMs: fetchTimeoutMs,
-          headers: dashHeaders(),
-        })
-        if (snap && typeof snap === "object") snaps.push(snap)
-      } catch { /* unit without a monitor (404), or away */ }
-    }))
-    if (!snaps.length) return false
+    const snaps = await fetchDashSparks(dash, dashToken, fetchTimeoutMs)
+    if (!snaps || !snaps.length) return false
     applySnapshots(snaps)
     return true
   }
@@ -897,8 +1026,9 @@ function startMonitor({
       }
 
       if (rest || !dash || fixed) markReady()
-      // An in-flight poll can outlive stop(); never report after it.
-      if (!stopped) report()
+      // An in-flight poll can outlive stop(); never report after it. Re-associate
+      // first: a snapshot may have arrived before the engine's models were known.
+      if (!stopped) { associatePinned(); report() }
     } finally {
       polling = false
     }
@@ -978,7 +1108,8 @@ export const SparkdashPlugin = async (input, options) => {
     staleWsMs: positiveMs(opts.staleWsMs, DEFAULT_STALE_WS_MS),
     refreshMs: positiveMs(opts.refreshMs, DEFAULT_REFRESH_MS),
   }
-  const concurrency = positiveInt(opts.concurrency, DEFAULT_CONCURRENCY)
+  const concurrency = typeof opts.concurrency === "number" &&
+    Number.isInteger(opts.concurrency) && opts.concurrency > 0 ? opts.concurrency : null
 
   // Engines pinned in options: {"engines": [{"url": ..., "apiKey": ...} | "http://..."]}
   const pinnedEngines = []
@@ -1028,9 +1159,22 @@ export const SparkdashPlugin = async (input, options) => {
         : null) ??
       authDashParsed?.token ??
       null
+    // The account's engine, when it signed in with one: the literal target
+    // its requests are forwarded to, polled directly, with the dash's rows
+    // matched to it for load.
+    const engineBase = normalizeEngineBase(auth?.metadata?.engine)
+    const engineKey = typeof auth?.metadata?.engineKey === "string" && auth.metadata.engineKey.trim()
+      ? auth.metadata.engineKey.trim()
+      : null
 
-    if (!dash && pinnedEngines.length === 0) return null
-    const key = dash ?? "__pinned__"
+    if (!dash && !engineBase && pinnedEngines.length === 0) return null
+    // One monitor per (dash, engine) shape so accounts don't stop/recreate
+    // each other: two dash-only accounts of one dash share its fleet monitor,
+    // two engine accounts of the same dash each keep their own engine.
+    const engineSig = engineBase ?? (pinnedEngines.length
+      ? `opts:${pinnedEngines.map((e) => e.base).sort().join(",")}`
+      : "fleet")
+    const key = `${dash ?? "nodash"}::${engineSig}`
     let monitor = monitors.get(key)
     if (!monitor) {
       monitor = startMonitor({
@@ -1038,7 +1182,7 @@ export const SparkdashPlugin = async (input, options) => {
         dashToken,
         provider: PROVIDER,
         input,
-        engines: pinnedEngines,
+        engines: engineBase ? [{ base: engineBase, apiKey: engineKey ?? defaultApiKey }] : pinnedEngines,
         defaultApiKey,
         isLoadEnabled,
         isHonestLoad,
@@ -1104,11 +1248,12 @@ export const SparkdashPlugin = async (input, options) => {
     auth: {
       provider: PROVIDER,
       ...(ICON ? { icon: ICON } : {}),
-      // One request at a time per engine is the engine's own admission;
-      // magpie's concurrency here only spaces agents' asks before that.
-      // Raise it with the "concurrency" option when several engines serve
-      // the same model or agents queue behind it.
-      maxConcurrency: concurrency,
+      // No concurrency is declared by default: the engine is its own
+      // admission (it queues, never 429s) and busy-last is the control loop —
+      // a cap we cannot size (lanes arrive only after discovery) would only
+      // add a second queue in front of the engine's. The "concurrency"
+      // option opts into a magpie-side cap for those who want the pacing.
+      ...(concurrency ? { maxConcurrency: concurrency } : {}),
       // magpie's own switches, as the provider editor's Plugin options
       // (OpenCode never reads them)
       options: [
@@ -1177,55 +1322,146 @@ export const SparkdashPlugin = async (input, options) => {
               type: "text",
               key: "dash",
               message: "Where is your sparkDash?",
-              placeholder: "http://your-sparkdash:5555",
+              placeholder: "http://your-sparkdash:5555  (empty: engines only)",
               validate: (v) => {
-                if (!parseDashInput(v)) return "That is not an http(s) address"
-                return undefined
+                const s = (v ?? "").trim()
+                if (!s) return undefined
+                return parseDashInput(s) ? undefined : "That is not an http(s) address"
+              },
+            },
+            {
+              type: "text",
+              key: "engine",
+              message: "Engine URL — where this account's requests go (optional)",
+              placeholder: "http://spark-1:8888  (?token=sk-… carries its key)",
+              validate: (v) => {
+                const s = (v ?? "").trim()
+                if (!s) return undefined
+                return parseDashInput(s) ? undefined : "That is not an http(s) address"
               },
             },
           ],
           async authorize(inputs) {
-            const parsed = parseDashInput(inputs?.dash)
-            if (!parsed) return { type: "failed", error: "That is not an http(s) address" }
-            const token = parsed.token ?? optsDashToken
-            let health = null
-            try {
-              health = await fetchJson(`${parsed.url}/api/health`, {
-                timeoutMs: timings.fetchTimeoutMs,
-                headers: token ? { authorization: `Bearer ${token}` } : undefined,
-              })
-            } catch (e) {
-              return {
-                type: "failed",
-                error: `sparkDash did not answer at ${parsed.url}: ${e?.message ?? e}`,
+            const dashRaw = typeof inputs?.dash === "string" ? inputs.dash.trim() : ""
+            const engineRaw = typeof inputs?.engine === "string" ? inputs.engine.trim() : ""
+            const dashParsed = dashRaw ? parseDashInput(dashRaw) : null
+            if (dashRaw && !dashParsed) return { type: "failed", error: "That is not an http(s) address" }
+            const engineParsed = engineRaw ? parseDashInput(engineRaw) : null
+            if (engineRaw && !engineParsed) return { type: "failed", error: "That is not an http(s) address" }
+            const engineBase = engineParsed ? normalizeEngineBase(engineParsed.url) : null
+            const engineKey = engineParsed?.token ?? null
+            if (!dashParsed && !engineBase) {
+              return { type: "failed", error: "Give a sparkDash address, an engine URL, or both" }
+            }
+
+            // The dash: health, and its four authMode cases.
+            if (dashParsed) {
+              const token = dashParsed.token ?? optsDashToken
+              let health = null
+              try {
+                health = await fetchJson(`${dashParsed.url}/api/health`, {
+                  timeoutMs: timings.fetchTimeoutMs,
+                  headers: token ? { authorization: `Bearer ${token}` } : undefined,
+                })
+              } catch (e) {
+                return {
+                  type: "failed",
+                  error: `sparkDash did not answer at ${dashParsed.url}: ${e?.message ?? e}`,
+                }
+              }
+              if (!health?.ok) {
+                return { type: "failed", error: `${dashParsed.url} answered, but not like sparkDash` }
+              }
+              if (health.authMode === "bearer" && !token) {
+                return {
+                  type: "failed",
+                  error: `sparkDash at ${dashParsed.url} requires a token (SPARKDASH_TOKEN); append ?token=... to the address or set "token" in plugin options`,
+                }
+              }
+              if (health.authMode === "required-missing") {
+                return {
+                  type: "failed",
+                  error:
+                    `sparkDash at ${dashParsed.url} is bound to a non-loopback address with no SPARKDASH_TOKEN set and refuses every request. ` +
+                    `Set SPARKDASH_TOKEN on the dash, or bind it to 127.0.0.1, then sign in again`,
+                }
               }
             }
-            if (!health?.ok) {
-              return { type: "failed", error: `${parsed.url} answered, but not like sparkDash` }
-            }
-            if (health.authMode === "bearer" && !token) {
-              return {
-                type: "failed",
-                error: `sparkDash at ${parsed.url} requires a token (SPARKDASH_TOKEN); append ?token=... to the address or set "token" in plugin options`,
+
+            // The engine: it must answer /v1/models from here, with its key.
+            let engineModels = null
+            if (engineBase) {
+              try {
+                const list = await fetchJson(`${engineBase}/v1/models`, {
+                  timeoutMs: timings.fetchTimeoutMs,
+                  headers: engineKey ? { authorization: `Bearer ${engineKey}` } : undefined,
+                })
+                const ids = (Array.isArray(list?.data) ? list.data : [])
+                  .map((item) => (typeof item?.id === "string" ? item.id.trim() : ""))
+                  .filter(Boolean)
+                if (!ids.length) throw new Error("answered, but not like an LLM engine")
+                engineModels = ids
+              } catch (e) {
+                return {
+                  type: "failed",
+                  error: `the engine at ${engineBase} did not answer: ${e?.message ?? e}`,
+                }
               }
             }
-            if (health.authMode === "required-missing") {
-              return {
-                type: "failed",
-                error:
-                  `sparkDash at ${parsed.url} is bound to a non-loopback address with no SPARKDASH_TOKEN set and refuses every request. ` +
-                  `Set SPARKDASH_TOKEN on the dash, or bind it to 127.0.0.1, then sign in again`,
+
+            // What the dash can see, from its REST snapshot. An older dash
+            // without REST skips the checks rather than failing on no evidence.
+            if (dashParsed) {
+              const token = dashParsed.token ?? optsDashToken
+              const sparks = await fetchDashSparks(dashParsed.url, token, timings.fetchTimeoutMs)
+              if (sparks) {
+                const rows = [...aggregateRows(sparks, dashParsed).values()]
+                if (engineBase) {
+                  const matched = matchRowsForEngine(engineBase, engineModels, rows)
+                  if (!matched.length) {
+                    return {
+                      type: "failed",
+                      error:
+                        `sparkDash at ${dashParsed.url} reports no engine matching ${engineBase} — it cannot be this engine's sensor. ` +
+                        `Check that the dash monitors it, or leave the engine field empty`,
+                    }
+                  }
+                  // Several rows matching by model is a legitimate capacity
+                  // shape: the queues aggregate to the min. Not a failure.
+                } else {
+                  if (!rows.length) {
+                    return { type: "failed", error: `sparkDash at ${dashParsed.url} reports no engines` }
+                  }
+                  const probes = await Promise.allSettled(
+                    rows.map((r) => engineReachable(r.base, defaultApiKey, timings.fetchTimeoutMs)),
+                  )
+                  if (!probes.some((p) => p.status === "fulfilled" && p.value)) {
+                    return {
+                      type: "failed",
+                      error:
+                        `the dash at ${dashParsed.url} reports engines at ${rows.map((r) => r.base).join(", ")}, ` +
+                        `but this machine can't reach them — fill the engine field with the engines' real addresses`,
+                    }
+                  }
+                }
               }
             }
-            log(`sign-in checked: ${parsed.url} (sparkDash v${health.version ?? "?"})`)
+
+            const accountId = dashParsed?.host ?? engineParsed?.host
+            log(`sign-in checked: ${dashParsed ? `${dashParsed.url} ` : ""}${engineBase ?? ""}`)
+            // oauth-shaped (no expires, never renewed) so magpie files each
+            // sign-in under 账号/Accounts — an account of the fleet, not a key.
             return {
               type: "success",
-              key: "sparkdash-local",
-              accountId: parsed.host,
+              refresh: "sparkdash",
+              access: "sparkdash",
+              accountId,
               metadata: {
-                dash: parsed.url,
-                email: parsed.host,
-                ...(token ? { token } : {}),
+                ...(dashParsed ? { dash: dashParsed.url } : {}),
+                ...(dashParsed?.token ? { token: dashParsed.token } : {}),
+                ...(engineBase ? { engine: engineBase } : {}),
+                ...(engineKey ? { engineKey } : {}),
+                email: accountId,
               },
             }
           },
@@ -1274,11 +1510,14 @@ export const SparkdashPlugin = async (input, options) => {
         const auth = await getAuth().catch(() => null)
         const m = ensureMonitor(auth, accountKeyOf())
         const list = m ? [...m.engines.values()] : []
-        const online = list.filter((e) => e.seen && e.available).length
-        const waiting = list.reduce((n, e) => n + (typeof e.waiting === "number" ? e.waiting : 0), 0)
+        const live = list.filter((e) => e.seen && e.available)
+        const online = live.length
+        const waiting = live.reduce((n, e) => n + depthOf(e), 0)
+        const lanes = live.reduce((n, e) => n + slotsOf(e), 0)
+        const used = live.reduce((n, e) => n + runningOf(e), 0)
         return {
           plan: online
-            ? `${online} engine${online > 1 ? "s" : ""} online${waiting ? ` · ${waiting} queued` : ""}`
+            ? `${online} engine${online > 1 ? "s" : ""} online${lanes > 0 ? ` · ${used}/${lanes} lanes` : ""}${waiting ? ` · ${waiting} queued` : ""}`
             : "no engine reachable",
           windows: [],
         }

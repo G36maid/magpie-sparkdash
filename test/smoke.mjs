@@ -276,14 +276,15 @@ for (let i = 0; i < 30 && !tagged; i++) {
 }
 check("live queue tag set (queue 2)", !!tagged, JSON.stringify(tags3.at(-1)))
 
-// engine idle → the tag clears on the next report
+// engine idle → the queue tag yields to the lanes-in-use tag (1 running of 4
+// lanes on the mock /health); queue depth no longer shows when nothing waits
 engineWaiting = 0
-let tagCleared = false
-for (let i = 0; i < 30 && !tagCleared; i++) {
+let tagLanes = false
+for (let i = 0; i < 30 && !tagLanes; i++) {
   await sleep(200)
-  tagCleared = tags3.at(-1)?.["GLM-5.3-Flash"] === ""
+  tagLanes = tags3.at(-1)?.["GLM-5.3-Flash"] === "1/4"
 }
-check("queue tag clears when idle", tagCleared, JSON.stringify(tags3.at(-1)))
+check("queue tag yields to lanes when idle", tagLanes, JSON.stringify(tags3.at(-1)))
 await plugin3.dispose?.()
 
 // 10. lane-based (honest) load: 100 × (running + waiting) / slotsTotal
@@ -342,7 +343,7 @@ check("REST fallback sets the queue tag", tags5.some((t) => t["rest-model"] === 
 // the usage card reads the monitor's live state
 const usage = await plugin5.auth.usage(async () => null)
 check("usage hook answers a fleet status line",
-  usage?.plan === "1 engine online · 1 queued", JSON.stringify(usage))
+  usage?.plan === "1 engine online · 0/4 lanes · 1 queued", JSON.stringify(usage))
 await plugin5.dispose?.()
 
 // 12. the snapshot's served model set beats the engine's whole /v1/models
