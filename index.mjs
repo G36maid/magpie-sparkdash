@@ -1,36 +1,48 @@
 // magpie-sparkdash — a magpie plugin provider fed by sparkDash.
 //
-// Sign in once, giving your sparkDash address; everything else is
-// automatic. The plugin subscribes to sparkDash's /ws snapshots and, from
-// each snapshot:
-//   - discovers every online unit and every LLM engine port it monitors
-//     (using the dash host for local units and each unit's lanIp for remote ones),
-//   - discovers each engine's model id(s), capabilities, and context length,
-//   - declares all of them as one magpie provider (sparkdash/<model>),
-//   - reports each model's load from the engine's queue depth
-//     (waiting > 0 => load past any BusyLoad threshold, scaled with the
-//     queue's depth: 100 + 25 per waiting request, so magpie's
-//     Busy-models-last routing sends the request to a ready candidate
-//     instead of standing in the engine's queue — and the routing trace
-//     shows how deep the queue was),
-//   - tags each model live with what it can see (engine count, queue depth
-//     once every engine serving it is queueing), so model pickers show the
-//     fleet's state without opening sparkDash,
-// and keeps those reports fresh while sparkDash streams (including a periodic
-// heartbeat before magpie's 5-minute load TTL). When the websocket is away
-// the plugin first falls back to sparkDash's REST snapshot
-// (GET /api/sparks + /api/sparks/:id/metrics — every backend's queue depth,
-// not only TensorFold's /health), then to polling each engine directly;
-// when no source is reachable (or the GUI load-reporting toggle is off) it
-// retracts its reports, and magpie routes as it would without the plugin
-// (fail-open).
+// Sign in with two fields, one account: where sparkDash is (the sensor) and,
+// optionally, one engine URL (the target — where this account's requests go,
+// when the engines aren't reachable at the addresses the dash reports; its
+// key rides in the address as ?token=). One engine per sign-in: several
+// engines mean several accounts, and magpie routes among them per account
+// exactly as it treats two OpenAI sign-ins. The plugin never picks an engine
+// — it forwards each account's requests to that account's URL, and reports
+// what the dash sees.
 //
-// The sign-in asks one question — where sparkDash is. No key is required for
-// an open sparkDash; a token-protected dash can be given as
-// http://host:5555?token=... or via the plugin "token" option. An "engines"
-// option still exists to pin engines directly (with or without sparkDash),
-// and an optional "apiKey" (global or per pinned engine) sets the Bearer key
-// sent to engines behind authentication.
+// Everything is validated at sign-in: the dash's /api/health (its four
+// authMode cases), the engine's /v1/models with its key, and — when both
+// fields are filled — the association (the dash's REST snapshot must show an
+// engine matching the URL, by address or by model set; zero match fails the
+// sign-in with the reason). A dash-only sign-in additionally checks that at
+// least one reported engine is reachable from here. Accounts are stored
+// oauth-shaped (no expires, never renewed) so magpie files them under
+// 账号/Accounts, not as keys.
+//
+// The account's load — its engine's queue depth, as far as it can be known:
+// the engine's own /health gauge first (TensorFold publishes one; the
+// account is this engine, its gauge is the precise one), else the dash's row
+// matched to the engine (address first, then exact model set, then overlap;
+// several matching rows aggregate to the min), recomputed on every snapshot
+// so a fleet that changes after sign-in follows along. Load is depth-aware:
+// 100 the moment a queue forms, 25 more per waiting request, so magpie's
+// Busy-models-last routing detours to a ready candidate instead of standing
+// in the queue — and the routing trace shows how deep it was.
+//
+// Each model also carries a live tag in magpie's pickers (engine count 2×,
+// lanes in use 6/8, queue N once every engine serving the model queues), and
+// the quota card shows the fleet line (engines online, lanes in use, queued).
+// While sparkDash streams, reports stay fresh (heartbeat before magpie's
+// 5-minute TTL); when the ws is away the dash's REST snapshot takes over
+// (GET /api/sparks + /api/sparks/:id/metrics — every backend's queue depth,
+// not only TensorFold's /health), then per-engine /health; when nothing is
+// reachable (or the GUI load toggle is off) reports are retracted and magpie
+// routes as it would without the plugin (fail-open).
+//
+// Two fallbacks, kept as they always were: leave the engine field empty and
+// the account is the dash's whole fleet (engines at dash-reported addresses);
+// leave the dash empty and the account is its engine alone (/v1/models +
+// /health). An "engines" option still pins engines without signing in, and
+// "apiKey" sets a global Bearer.
 //
 // Works with (see also the README):
 //   - sparkDash by Mia's AI Lab   https://github.com/MiaAI-Lab/sparkDash
@@ -56,6 +68,8 @@
 //     served (llama-swap lists every configured model, loaded or not) is not
 //     listed: the snapshot's model set wins, so a request never lands on a
 //     model that is not actually loaded.
+//   - workers never carry engines: the dash's registry keeps them from LLM
+//     monitoring, and a stray row on one must not become a second engine.
 
 import { readFileSync } from "node:fs"
 
@@ -89,9 +103,6 @@ const log = (...a) => console.log(PLUGIN_TAG, ...a)
 
 const positiveMs = (v, fallback) =>
   typeof v === "number" && Number.isFinite(v) && v > 0 ? v : fallback
-
-const positiveInt = (v, fallback) =>
-  typeof v === "number" && Number.isInteger(v) && v > 0 ? v : fallback
 
 const formatHostPort = (host, port) => {
   const clean = String(host ?? "").trim().replace(/^\[(.*)\]$/, "$1")
@@ -672,7 +683,6 @@ function startMonitor({
   }
   const fixed = pinned.length > 0
 
-  const dashHeaders = () => (dashToken ? { authorization: `Bearer ${dashToken}` } : undefined)
 
   // One load call per recipient: provider-wide (the fallback for accounts
   // without their own report) and once per account this monitor serves.
@@ -1295,19 +1305,19 @@ export const SparkdashPlugin = async (input, options) => {
         },
         {
           key: "queue_tag",
-          label: "Show queue state as a model tag",
-          description: "When on, each model carries a live tag in magpie's model pickers: the engine count once several serve it (2×), and the queue depth (queue 3) once every engine serving it is queueing. Off: no tags are set.",
+          label: "Show fleet state as a model tag",
+          description: "When on, each model carries a live tag in magpie's model pickers: the engine count once several serve it (2×), the lanes in use (6/8) while anything runs, and the queue depth (queue 3) once every engine serving it is queueing. Off: no tags are set.",
           labels: {
-            zh: "将队列状态显示为模型标签",
-            "zh-TW": "將佇列狀態顯示為模型標籤",
-            ja: "キュー状態をモデルタグとして表示",
-            de: "Warteschlangenstatus als Modell-Tag",
+            zh: "将机群状态显示为模型标签",
+            "zh-TW": "將機群狀態顯示為模型標籤",
+            ja: "フリート状態をモデルタグとして表示",
+            de: "Flottenstatus als Modell-Tag",
           },
           descriptions: {
-            zh: "开启后，每个模型在 magpie 的模型选择器里带一个实时标签：多台引擎服务时显示数量（2×），所有引擎都在排队时显示队列深度（queue 3）。关闭后不设置标签。",
-            "zh-TW": "開啟後，每個模型在 magpie 的模型選擇器裡帶一個即時標籤：多台引擎服務時顯示數量（2×），所有引擎都在排隊時顯示佇列深度（queue 3）。關閉後不設定標籤。",
-            ja: "オンにすると、magpie のモデル選択画面で各モデルにライブタグが付きます：複数エンジンが担当すればその数（2×）、担当エンジン全部がキューイング中ならキューの深さ（queue 3）。オフではタグを付けません。",
-            de: "An: jedes Modell trägt in magpies Modellauswahl einen Live-Tag — die Zahl der Engines, wenn mehrere dienen (2×), und die Tiefe der Warteschlange (queue 3), sobald jede dienende Engine wartet. Aus: keine Tags.",
+            zh: "开启后，每个模型在 magpie 的模型选择器里带一个实时标签：多台引擎服务时显示数量（2×），有请求在跑时显示并发道使用（6/8），所有引擎都在排队时显示队列深度（queue 3）。关闭后不设置标签。",
+            "zh-TW": "開啟後，每個模型在 magpie 的模型選擇器裡帶一個即時標籤：多台引擎服務時顯示數量（2×），有請求在跑時顯示併發道使用（6/8），所有引擎都在排隊時顯示佇列深度（queue 3）。關閉後不設定標籤。",
+            ja: "オンにすると、magpie のモデル選択画面で各モデルにライブタグが付きます：複数エンジンが担当すればその数（2×）、リクエストが走っている間は使用中のレーン（6/8）、担当エンジン全部がキューイング中ならキューの深さ（queue 3）。オフではタグを付けません。",
+            de: "An: jedes Modell trägt in magpies Modellauswahl einen Live-Tag — die Zahl der Engines, wenn mehrere dienen (2×), die belegten Lanes, solange etwas läuft (6/8), und die Tiefe der Warteschlange (queue 3), sobald jede dienende Engine wartet. Aus: keine Tags.",
           },
           default: true,
         },
@@ -1316,7 +1326,7 @@ export const SparkdashPlugin = async (input, options) => {
         {
           type: "api",
           keyless: true, // no key asked: the prompts carry the address
-          label: "sparkDash dashboard",
+          label: "sparkDash fleet",
           prompts: [
             {
               type: "text",
@@ -1493,8 +1503,8 @@ export const SparkdashPlugin = async (input, options) => {
             // send the prompt to the configured base — localhost:8888 is other
             // services' port too (Jupyter's, among others).
             const message = requestedModel
-              ? `no sparkDash engine serving ${requestedModel} is reachable; sign in to a dash that reports one, or pin the engine in the plugin options`
-              : `no sparkDash engine is reachable; sign in to a dash that reports one, or pin the engines in the plugin options`
+              ? `no sparkDash engine serving ${requestedModel} is reachable; sign in with the engine's URL (dash + engine), or with a dash that reports one`
+              : `no sparkDash engine is reachable; sign in with a dash that reports one, or with each engine's URL`
             log("no engine for the request; answering 503 instead of sending it anywhere")
             return new Response(
               JSON.stringify({
@@ -1564,7 +1574,7 @@ export const SparkdashPlugin = async (input, options) => {
         const list = { ...(provider.models ?? {}) }
         list[Symbol.for("magpie.fellBack")] = true
         list[Symbol.for("magpie.fellBackWhy")] =
-          "no sparkDash engine is reachable right now; magpie keeps the models it had. Sign in to a dash that reports one, or pin the engines in the plugin options."
+          "no sparkDash engine is reachable right now; magpie keeps the models it had. Sign in again when the fleet is back."
         return list
       },
     },
