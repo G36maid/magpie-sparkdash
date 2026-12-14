@@ -5,6 +5,7 @@
 // and multi-instance isolation.
 // Run: node --test test/cases.test.mjs
 
+import { readFileSync } from "node:fs"
 import { test, afterEach } from "node:test"
 import assert from "node:assert"
 import { startEngine, startDash, spark, row, mockMagpie, eventually, sleep, cleanupAll } from "./helpers.mjs"
@@ -519,6 +520,14 @@ test("concurrency: no declaration by default; the option declares it", async () 
 
   const capped = await makePlugin(mockMagpie().input, { concurrency: 6 })
   assert.equal(capped.auth.maxConcurrency, 6)
+})
+
+test("package contracts: repository and the glob test script", () => {
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
+  assert.equal(pkg.repository?.url, "git+https://github.com/G36maid/magpie-sparkdash.git",
+    "npm trusted publishing verifies repository.url against this repo — absent or mismatched, the publish fails with a misleading 404")
+  assert.equal(pkg.scripts.test, 'node --test "test/*.test.mjs" && node test/smoke.mjs',
+    "node ≥ 24 runs a directory argument as one module — hand node --test the glob, not a directory")
 })
 
 // ---------------------------------------------------------------------------
