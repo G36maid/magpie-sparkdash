@@ -3,9 +3,14 @@ name: release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
+  # npm trusted publishing: GitHub signs a short-lived proof that this exact
+  # workflow is running, and npm checks it against the publisher configured
+  # on npmjs.com — no token secret exists anywhere.
+  id-token: write
 
 jobs:
   release:
@@ -15,10 +20,17 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
       - run: npm test
-      # the GitHub release, notes generated from the commits since the last tag
-      # (npm publish stays manual: the npm account is 2FA-protected)
-      - run: gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag --latest
+      # npm reads the workflow's proof by itself: no NODE_AUTH_TOKEN, no
+      # NPM_TOKEN — setting either would send npm back to legacy auth and
+      # the publish would fail.
+      - run: npm publish --provenance
+      # the GitHub release, notes generated from the commits since the last
+      # tag (manual runs on main skip this — the version's release exists)
+      - if: startsWith(github.ref, 'refs/tags/')
+        run: gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag --latest
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
