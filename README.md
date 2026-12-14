@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="icon.png" width="110" alt="magpie-sparkdash — a lightning bolt on amber, sparkDash's mark">
+<img src="banner.png" width="100%" alt="magpie-sparkdash — Your DGX Spark fleet, with live load in magpie">
 
 # magpie-sparkdash
 
