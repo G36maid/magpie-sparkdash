@@ -204,6 +204,49 @@ const normalizeEngineBase = (u) => {
   return parsed.url.replace(/\/v1$/i, "")
 }
 
+// ---- auth.same: how magpie tells one of our accounts from another ---------
+
+// The dash an account record points at, as far as the record tells: the
+// stored dash's host, else the account's own id (the sign-in names it by
+// the dash host — or the engine's, for engine-only accounts). "" when the
+// record says neither.
+const dashHostOf = (r) => {
+  const parsed = parseDashInput(r?.metadata?.dash)
+  if (parsed) return parsed.host
+  const who = typeof r?.metadata?.email === "string" ? r.metadata.email : r?.accountId
+  return typeof who === "string" && who ? who : ""
+}
+
+// The engine an account record forwards to: its normalized base, "" when
+// the account is the dash's whole fleet, null when what it stored doesn't
+// parse (older or hand-edited records — magpie's own rules decide then).
+const engineBaseOf = (r) => {
+  const raw = r?.metadata?.engine
+  if (!raw) return ""
+  return normalizeEngineBase(raw)
+}
+
+// The auth.same hook magpie consults before its own rules when a sign-in
+// settles (internal/plugin/host.js): two records of the same shape — same
+// dash host, same engine (or both fleet-wide) — are one account, so
+// signing in again replaces the record instead of piling a duplicate onto
+// 帳號/Accounts. It also heals a list that already accumulated duplicates:
+// settle folds every matching record into the first, so one re-sign-in
+// after updating the plugin clears them all. Records without a readable
+// dash identity are left to magpie's defaults (undefined), and credentials
+// ride along: the newer sign-in's tokens win, the way re-signing updates
+// an account. A dash-only account and a dash+engine account of one dash
+// stay apart — one account per engine is the design.
+const sameAccount = (a, b) => {
+  const da = dashHostOf(a)
+  const db = dashHostOf(b)
+  if (!da || !db) return undefined
+  const ea = engineBaseOf(a)
+  const eb = engineBaseOf(b)
+  if (ea === null || eb === null) return undefined
+  return da === db && ea === eb
+}
+
 async function fetchJson(url, { timeoutMs = DEFAULT_FETCH_TIMEOUT_MS, headers } = {}) {
   const r = await fetch(url, {
     signal: AbortSignal.timeout(timeoutMs),
@@ -1257,6 +1300,9 @@ export const SparkdashPlugin = async (input, options) => {
   return {
     auth: {
       provider: PROVIDER,
+      // One account per shape: magpie asks this before its own rules when
+      // a sign-in settles — a repeated sign-in replaces, never duplicates.
+      same: sameAccount,
       ...(ICON ? { icon: ICON } : {}),
       // No concurrency is declared by default: the engine is its own
       // admission (it queues, never 429s) and busy-last is the control loop —

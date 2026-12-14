@@ -181,3 +181,125 @@ test("dash only, one reachable engine → success", async () => {
   const res = await authorize(plugin, { dash: dash.url, engine: "" })
   assert.equal(res.type, "success")
 })
+
+// ---- auth.same: repeated sign-ins are one account, not a pile -------------
+//
+// magpie's settle (internal/plugin/host.js) consults the plugin's auth.same
+// hook before its own rules; the records it hands it are the saved shapes:
+// { type: "oauth", refresh, access, accountId, metadata: { dash, engine,
+// token, engineKey, email } }.
+
+const rec = (accountId, { dash, engine, token, engineKey, email } = {}) => ({
+  type: "oauth",
+  refresh: "sparkdash",
+  access: "sparkdash",
+  accountId,
+  metadata: {
+    ...(dash ? { dash } : {}),
+    ...(engine ? { engine } : {}),
+    ...(token ? { token } : {}),
+    ...(engineKey ? { engineKey } : {}),
+    email: accountId,
+  },
+})
+
+test("auth.same: wired on the plugin's auth hook", async () => {
+  const plugin = await makePlugin()
+  assert.equal(typeof plugin.auth.same, "function")
+})
+
+test("auth.same: same dash signed in again (any URL spelling, any token) → one account", async () => {
+  const plugin = await makePlugin()
+  const a = rec("spark-3343:5555", { dash: "http://spark-3343:5555", token: "t1" })
+  // re-signed with a trailing slash and a fresh token: same shape, newer creds
+  const b = rec("spark-3343:5555", { dash: "http://spark-3343:5555/", token: "t2" })
+  assert.equal(plugin.auth.same(a, b), true)
+})
+
+test("auth.same: dash + same engine re-signed → one account", async () => {
+  const plugin = await makePlugin()
+  const a = rec("spark-3343:5555", { dash: "http://spark-3343:5555", engine: "http://spark-1:8888" })
+  const b = rec("spark-3343:5555", { dash: "http://spark-3343:5555", engine: "http://spark-1:8888/" })
+  assert.equal(plugin.auth.same(a, b), true)
+})
+
+test("auth.same: engine recorded with a /v1 tail normalizes to the same account", async () => {
+  const plugin = await makePlugin()
+  const a = rec("spark-3343:5555", { dash: "http://spark-3343:5555", engine: "http://spark-1:8888" })
+  const b = rec("spark-3343:5555", { dash: "http://spark-3343:5555", engine: "http://spark-1:8888/v1" })
+  assert.equal(plugin.auth.same(a, b), true)
+})
+
+test("auth.same: dash-only vs dash+engine of one dash → two accounts", async () => {
+  const plugin = await makePlugin()
+  const fleet = rec("spark-3343:5555", { dash: "http://spark-3343:5555" })
+  const engine = rec("spark-3343:5555", { dash: "http://spark-3343:5555", engine: "http://spark-1:8888" })
+  assert.equal(plugin.auth.same(fleet, engine), false)
+})
+
+test("auth.same: two different engines of one dash → two accounts", async () => {
+  const plugin = await makePlugin()
+  const one = rec("spark-3343:5555", { dash: "http://spark-3343:5555", engine: "http://spark-1:8888" })
+  const two = rec("spark-3343:5555", { dash: "http://spark-3343:5555", engine: "http://spark-2:8888" })
+  assert.equal(plugin.auth.same(one, two), false)
+})
+
+test("auth.same: different dashes → two accounts", async () => {
+  const plugin = await makePlugin()
+  const a = rec("spark-3343:5555", { dash: "http://spark-3343:5555" })
+  const b = rec("192.168.1.7:5555", { dash: "http://192.168.1.7:5555" })
+  assert.equal(plugin.auth.same(a, b), false)
+})
+
+test("auth.same: engine-only records named by the engine host, no dash → same engine, one account", async () => {
+  const plugin = await makePlugin()
+  const a = rec("localhost:9001", { engine: "http://localhost:9001" })
+  const b = rec("localhost:9001", { engine: "http://localhost:9001" })
+  assert.equal(plugin.auth.same(a, b), true)
+})
+
+test("auth.same: unreadable records → undefined (magpie's own rules decide)", async () => {
+  const plugin = await makePlugin()
+  assert.equal(plugin.auth.same(rec("", {}), rec("", {})), undefined)
+  assert.equal(plugin.auth.same(undefined, rec("x:1", { dash: "http://x:1" })), undefined)
+  // a record whose engine doesn't parse can't be judged either
+  assert.equal(plugin.auth.same(
+    rec("d:1", { dash: "http://d:1", engine: "::::" }),
+    rec("d:1", { dash: "http://d:1" }),
+  ), undefined)
+})
+
+// settle, as magpie's host.js runs it over the saved records (its own rule
+// spelled out by the hook): the sign-in lands on the first account its
+// same() answers true for, and every later duplicate folds away with it —
+// one re-sign-in clears an accumulated pile.
+const settleShape = (same, existing, incoming) => {
+  const all = { incoming }
+  for (const [k, v] of Object.entries(existing)) all[k] = v
+  const now = all.incoming // settle captures the new record before it loops
+  // accountsOf: the provider's own key first, then the #slots in order
+  const keys = Object.keys(existing).sort((a, b) => (a === "magpie-sparkdash" ? -1 : b === "magpie-sparkdash" ? 1 : a < b ? -1 : 1))
+  let into = ""
+  for (const k of keys) {
+    const told = same(now, all[k])
+    if (into) {
+      if (told === true) delete all[k]
+      continue
+    }
+    if (told !== true) continue
+    all[k] = now
+    delete all.incoming
+    into = k
+  }
+  return { kept: into || "incoming", remaining: Object.keys(all).sort() }
+}
+
+test("settle shape: one re-sign-in folds a pile of duplicates into one account", async () => {
+  const plugin = await makePlugin()
+  const pile = {}
+  for (let i = 0; i < 12; i++) pile[`magpie-sparkdash#${i}`] = rec("spark-3343:5555", { dash: "http://spark-3343:5555" })
+  pile["magpie-sparkdash"] = rec("spark-3343:5555", { dash: "http://spark-3343:5555" })
+  const res = settleShape(plugin.auth.same, pile, rec("spark-3343:5555", { dash: "http://spark-3343:5555/", token: "fresh" }))
+  assert.equal(res.kept, "magpie-sparkdash", "settles into the provider's first account key")
+  assert.deepEqual(res.remaining, ["magpie-sparkdash"], "every duplicate is gone")
+})
