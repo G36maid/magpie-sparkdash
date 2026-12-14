@@ -173,6 +173,30 @@ const tagOf = (engines) => {
   return parts.join(" · ").slice(0, TAG_MAX)
 }
 
+// ---- the account's card: a static plan, a live fleet window ---------------
+
+// The plan label stays still: magpie folds the accounts' list by provider +
+// account + plan (routing/client.js foldActs), so a moving line here once
+// drew a card per state the fleet passed through — one engine showing as
+// "14 個帳號". The live fleet state rides the card as its text window:
+// a display with no count is text alone to magpie — information, never a
+// share it routes or rests the account by.
+const FLEET_PLAN = "local"
+
+const fleetWindowOf = (engines) => {
+  const live = engines.filter((e) => e.seen && e.available)
+  const online = live.length
+  const waiting = live.reduce((n, e) => n + depthOf(e), 0)
+  const lanes = live.reduce((n, e) => n + slotsOf(e), 0)
+  const used = live.reduce((n, e) => n + runningOf(e), 0)
+  return {
+    name: "fleet",
+    display: online
+      ? `${online} engine${online > 1 ? "s" : ""} online${lanes > 0 ? ` · ${used}/${lanes} lanes` : ""}${waiting ? ` · ${waiting} queued` : ""}`
+      : "no engine reachable",
+  }
+}
+
 // Parse a sparkDash URL, preserving any reverse-proxy subpath and extracting
 // an optional ?token=... query parameter for SPARKDASH_TOKEN auth.
 const parseDashInput = (u) => {
@@ -1561,22 +1585,12 @@ export const SparkdashPlugin = async (input, options) => {
           },
         }
       },
-      // magpie's own hook: the provider's status line on the quota card.
+      // magpie's own hook: the account's card (its plan and windows) —
+      // see FLEET_PLAN above for why the plan must not move.
       async usage(getAuth) {
         const auth = await getAuth().catch(() => null)
         const m = ensureMonitor(auth, accountKeyOf())
-        const list = m ? [...m.engines.values()] : []
-        const live = list.filter((e) => e.seen && e.available)
-        const online = live.length
-        const waiting = live.reduce((n, e) => n + depthOf(e), 0)
-        const lanes = live.reduce((n, e) => n + slotsOf(e), 0)
-        const used = live.reduce((n, e) => n + runningOf(e), 0)
-        return {
-          plan: online
-            ? `${online} engine${online > 1 ? "s" : ""} online${lanes > 0 ? ` · ${used}/${lanes} lanes` : ""}${waiting ? ` · ${waiting} queued` : ""}`
-            : "no engine reachable",
-          windows: [],
-        }
+        return { plan: FLEET_PLAN, windows: [fleetWindowOf(m ? [...m.engines.values()] : [])] }
       },
     },
 

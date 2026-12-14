@@ -346,8 +346,8 @@ check("REST fallback sets the queue tag", tags5.some((t) => t["rest-model"] === 
   JSON.stringify(tags5.at(-1)))
 // the usage card reads the monitor's live state
 const usage = await plugin5.auth.usage(async () => null)
-check("usage hook answers a fleet status line",
-  usage?.plan === "1 engine online · 0/4 lanes · 1 queued", JSON.stringify(usage))
+check("usage hook answers a static plan with the fleet state as its window",
+  usage?.plan === "local" && usage?.windows?.[0]?.display === "1 engine online · 0/4 lanes · 1 queued", JSON.stringify(usage))
 await plugin5.dispose?.()
 
 // 12. the snapshot's served model set beats the engine's whole /v1/models

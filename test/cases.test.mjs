@@ -335,7 +335,7 @@ test("tag shows lanes in use; queue depth takes priority", async () => {
   )
 })
 
-test("status card: engines online, lanes in use, queued", async () => {
+test("status card: a static plan, the live fleet state as a text window", async () => {
   const engine = await startEngine({ models: [{ id: "X" }], waiting: 2, running: 1, slotsTotal: 4 })
   const magpie = mockMagpie()
   const plugin = await makePlugin(magpie.input)
@@ -344,9 +344,26 @@ test("status card: engines online, lanes in use, queued", async () => {
   await eventually(() => magpie.lastLoadFor("X") !== undefined)
 
   const usage = await plugin.auth.usage(async () => auth)
-  assert.match(usage.plan, /1 engine online/)
-  assert.match(usage.plan, /1\/4 lanes/)
-  assert.match(usage.plan, /2 queued/)
+  assert.equal(usage.plan, "local")
+  assert.equal(usage.windows.length, 1)
+  assert.match(usage.windows[0].display, /1 engine online/)
+  assert.match(usage.windows[0].display, /1\/4 lanes/)
+  assert.match(usage.windows[0].display, /2 queued/)
+})
+
+test("status card: the fleet window says why there is nothing to say", async () => {
+  // a dash that answers, reporting engines this machine cannot reach
+  const dash = await startDash({
+    sparks: [spark({ id: "u1", isLocal: true, ports: [59998], rows: [row({ port: 59998, modelId: "X" })] })],
+  })
+  const magpie = mockMagpie()
+  const plugin = await makePlugin(magpie.input)
+  const auth = account(dash.base)
+  await plugin.auth.loader(async () => auth)
+
+  const usage = await plugin.auth.usage(async () => auth)
+  assert.equal(usage.plan, "local")
+  assert.match(usage.windows[0].display, /no engine reachable/)
 })
 
 // ---------------------------------------------------------------------------
