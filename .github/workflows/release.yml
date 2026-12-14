@@ -26,9 +26,15 @@ jobs:
       # npm reads the workflow's proof by itself: no NODE_AUTH_TOKEN, no
       # NPM_TOKEN — setting either would send npm back to legacy auth and
       # the publish would fail.
-      - run: npm publish --provenance
-      # the GitHub release, notes generated from the commits since the last
-      # tag (manual runs on main skip this — the version's release exists)
+      # stage-only: the version lands in npm's staging area, never straight
+      # to the registry. node 26 ships npm 11.12; the stage commands need
+      # 11.15+, so bump npm first.
+      - run: npm install -g npm@latest
+      - run: npm stage publish
+      # the version waits for a maintainer's 2FA approval on npmjs.com
+      # (package page → Pending versions) or `npm stage approve` — it goes
+      # public only then. The GitHub release, meanwhile, is written here,
+      # notes generated from the commits since the last tag.
       - if: startsWith(github.ref, 'refs/tags/')
         run: gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag --latest
         env:
