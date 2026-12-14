@@ -20,6 +20,5 @@ npm test
 ## Verifying in the web UI
 
 `magpie web` serves the full app in a browser (it prints the link, e.g.
-`http://127.0.0.1:3430/?k=…`). Use it to check behavior visually: 路由 shows
-live routing and the 帳號與金鑰 section; the sparkDash provider editor shows
-accounts and models.
+`http://127.0.0.1:3430/?k=…`) — use it to verify the plugin's behavior
+visually.
