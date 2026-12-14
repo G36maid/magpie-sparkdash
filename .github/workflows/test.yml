@@ -23,3 +23,16 @@ jobs:
           node-version: ${{ matrix.node }}
       # zero dependencies: no install, the suite runs as-is
       - run: npm test
+      # two external contracts an agent would silently break:
+      # - npm trusted publishing verifies repository.url against this repo
+      #   (absent/mismatched → the publish fails with a misleading 404)
+      # - node ≥ 24 no longer expands directory arguments to node --test
+      - name: package contracts
+        run: |
+          node -e "
+            const p = require('./package.json');
+            if (p.repository?.url !== 'git+https://github.com/G36maid/magpie-sparkdash.git')
+              throw new Error('package.json repository.url must stay git+https://github.com/G36maid/magpie-sparkdash.git — npm trusted publishing verifies it and a mismatch fails the publish with a misleading 404');
+            if (p.scripts.test !== 'node --test "test/*.test.mjs" && node test/smoke.mjs')
+              throw new Error('the test script must hand node --test a glob, not a directory — node >= 24 runs a directory as one module');
+          "
