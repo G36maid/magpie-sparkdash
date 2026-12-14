@@ -567,6 +567,29 @@ class Engine {
     return changed || !this.capsLoaded
   }
 
+  // The dash's served set as a narrowing hint only, for pinned engines —
+  // the account's own engine, whose /v1/models is the base truth. The hint
+  // trims what the engine lists down to what the dash sees serving (the
+  // llama-swap shape); a stale or empty hint never replaces the engine's
+  // list, and discover's own rule (empty intersection → the full list)
+  // keeps a lagging row from erasing a model the engine serves.
+  noteServedHint(ids) {
+    const clean = []
+    for (const id of ids) {
+      if (typeof id === "string" && id.trim() && !clean.includes(id.trim())) {
+        clean.push(id.trim())
+      }
+    }
+    if (!clean.length) return false
+    const next = new Set(clean)
+    const changed = !this.snapshotModels
+      || this.snapshotModels.size !== next.size
+      || [...next].some((id) => !this.snapshotModels.has(id))
+    this.snapshotModels = next
+    if (changed) this.capsLoaded = false
+    return changed || !this.capsLoaded
+  }
+
   async discover() {
     if (this._discovering) return this._discovering
     this._discovering = this._discoverImpl().finally(() => {
@@ -893,15 +916,42 @@ function startMonitor({
         engines.set(base, e)
         log(`discovered engine ${base} (unit ${info.unitId})`)
       }
+      const prevModelId = e.modelId
       e.dashManaged = true
-      if (info.backend) e.backend = info.backend
-      if (info.available) {
+      if (info.backend && (!e.pinned || !e.backend)) e.backend = info.backend
+      if (e.pinned) {
+        // The account is this engine: its own /health owns availability, the
+        // queue and lanes (poll reads it every tick), its /v1/models owns the
+        // model list, its owned_by the backend label. The dash's row lands in
+        // the *Dash fields as the fallback gauge, its contextLength fills
+        // only what the engine hasn't said, and its served set narrows the
+        // engine's list (the llama-swap shape) without ever replacing it.
+        if (info.available) {
+          e.waitingDash = info.waiting
+          e.runningDash = info.running
+          if (info.slotsTotal !== null) e.slotsDash = info.slotsTotal
+          if (info.context !== null && e.context == null) e.context = info.context
+        } else {
+          // the dash's view went away: its fallback gauge is stale — clear
+          // it; the engine's own health still owns availability
+          e.waitingDash = null
+          e.runningDash = null
+          e.slotsDash = null
+        }
+        if (e.noteServedHint(info.modelIds)) {
+          // Re-apply the narrowing against the engine's own /v1/models.
+          discoverPromises.push(
+            e.discover().then((ok) => {
+              if (ok && !stopped) { associatePinned(); report() }
+            }).catch(() => {}),
+          )
+        }
+      } else if (info.available) {
         e.available = true
         e.waiting = info.waiting
         e.running = info.running
         if (info.slotsTotal !== null) e.slotsTotal = info.slotsTotal
         if (info.context !== null) e.context = info.context
-        const prevModelId = e.modelId
         const needsDiscover = e.syncModelsFromSnapshot(info.modelIds)
         if (e.modelId && e.modelId !== prevModelId) {
           log(
@@ -927,10 +977,16 @@ function startMonitor({
     }
 
     // Any previously dash-discovered engine absent from the snapshot (e.g. unit
-    // went offline or port removed) must be marked unavailable.
+    // went offline or port removed) must be marked unavailable. A pinned
+    // engine keeps its own health's verdict: only its fallback gauge clears —
+    // the next poll decides whether the account's engine is up.
     for (const [base, e] of engines) {
       if (observed.has(base)) continue
-      if (!e.pinned || e.dashManaged) {
+      if (e.pinned) {
+        e.waitingDash = null
+        e.runningDash = null
+        e.slotsDash = null
+      } else {
         e.available = false
         e.waiting = null
         e.running = null
@@ -1082,7 +1138,12 @@ function startMonitor({
 
       const targets = []
       for (const e of engines.values()) {
-        if (!dashLike || (e.pinned && !e.dashManaged)) {
+        // Pinned engines are polled whatever the dash says — even one the
+        // snapshot claims: its own /health is the account's precise gauge
+        // (context, lanes, queue), and skipping it once the dash names its
+        // base was leaving the model context at the 128K default forever
+        // whenever the dash's rows carry no contextLength.
+        if (!dashLike || e.pinned) {
           targets.push(e)
         }
       }
@@ -1092,6 +1153,9 @@ function startMonitor({
           targets.map(async (e) => {
             if (!e.seen || !e.capsLoaded) await e.discover()
             if (e.seen) {
+              // The engine's own health answers for itself — a pinned engine
+              // most of all: the account forwards to its URL, so its verdict
+              // is ours, not the dash's view of its own reachability.
               e.available = await e.readHealth()
             } else {
               e.available = false
@@ -1608,7 +1672,13 @@ export const SparkdashPlugin = async (input, options) => {
       for (const e of enginesOf(null)) {
         if (!e.seen) continue
         for (const id of e.modelIds()) {
-          p.models[id] ??= modelEntry(e, id)
+          const fresh = modelEntry(e, id)
+          // Follow reality: a fresh read whose engine knows its context
+          // replaces what's stored (the first write may have raced the
+          // engine's /health and frozen the 128K default in); a fresh read
+          // from an engine without one keeps what's stored, so a temporary
+          // health outage doesn't stomp a real context with the default.
+          p.models[id] = e.context == null && p.models[id] ? p.models[id] : fresh
         }
       }
     },

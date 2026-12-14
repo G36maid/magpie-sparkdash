@@ -7,7 +7,7 @@
 
 import { test, afterEach } from "node:test"
 import assert from "node:assert"
-import { startEngine, startDash, spark, row, mockMagpie, eventually, cleanupAll } from "./helpers.mjs"
+import { startEngine, startDash, spark, row, mockMagpie, eventually, sleep, cleanupAll } from "./helpers.mjs"
 
 const { default: PLUGIN } = await import("../index.mjs")
 
@@ -161,6 +161,150 @@ test("load association: an exact model-set row beats a partial-overlap row", asy
 
   await eventually(() => magpie.lastLoadFor("Y") !== undefined)
   assert.equal(magpie.lastLoadFor("Y"), 225, "the [X,Y] row is this engine's, not a min with the X-only row")
+})
+
+test("dash + engine, dash-claimed engine: its own /health stays the gauge", async () => {
+  // The dash's row names the engine's base and carries no contextLength
+  // (older sparkDash builds don't): the pinned account must keep reading its
+  // own engine after the snapshot claims it, or the model context falls back
+  // to the 128K default forever — and the queue gauge, to the row's 0.
+  const engine = await startEngine({ models: [{ id: "X" }], waiting: 2, slotsTotal: 4, contextLength: 1048576 })
+  const dash = await startDash({
+    sparks: [spark({ id: "u1", isLocal: true, ports: [engine.port], rows: [row({ port: engine.port, modelId: "X" })] })],
+  })
+  const magpie = mockMagpie()
+  const plugin = await makePlugin(magpie.input)
+  await plugin.auth.loader(async () => account(dash.base, engine.base))
+  // sparkDash pushes a snapshot every second: keep one coming so the test
+  // spans several row-vs-gauge cycles, like production
+  const ticker = setInterval(() => dash.push(), 300)
+
+  await eventually(() => magpie.lastLoadFor("X") !== undefined)
+  await sleep(1500)
+  clearInterval(ticker)
+  assert.equal(magpie.lastLoadFor("X"), 150, "the load is the engine's own queue (waiting 2 → 150), not the row's 0")
+  const models = await plugin.provider.models({ models: {} }, { auth: account(dash.base, engine.base) })
+  assert.equal(models.X.limit.context, 1048576, "the context is the engine's own, not the 131072 default")
+})
+
+test("dash + engine: a missed first health read heals on later polls", async () => {
+  // /health away at sign-in (TensorFold restarting): the engine's own health
+  // owns availability, so the account reads as down — no model listed with an
+  // invented 128K context, magpie keeps its last list — and once the engine's
+  // health answers again the model returns with its real context.
+  const engine = await startEngine({ models: [{ id: "X" }], contextLength: 1048576, failHealth: true })
+  const dash = await startDash({
+    sparks: [spark({ id: "u1", isLocal: true, ports: [engine.port], rows: [row({ port: engine.port, modelId: "X" })] })],
+  })
+  const magpie = mockMagpie()
+  const plugin = await makePlugin(magpie.input)
+  const auth = account(dash.base, engine.base)
+  await plugin.auth.loader(async () => auth)
+
+  await eventually(() => magpie.lastLoadFor("X") !== undefined)
+  const before = await plugin.provider.models({ models: {} }, { auth })
+  assert.equal(before.X, undefined, "the engine's gauge is unknown: nothing invented, magpie keeps its last list")
+  assert.ok(before[Symbol.for("magpie.fellBack")], "the fallback is told")
+
+  engine.set({ failHealth: false })
+  const healed = await eventually(async () => {
+    const models = await plugin.provider.models({ models: {} }, { auth })
+    return models.X?.limit?.context === 1048576 ? models : null
+  })
+  assert.ok(healed, "the model returns with the engine's own context once health answers")
+})
+
+test("dash + engine: the engine's own health owns availability", async () => {
+  // The dash's row claims the port down; the engine itself answers. The
+  // account forwards to the engine's URL, so our reachability is what
+  // routing needs — not the dash's view of its own reachability.
+  const engine = await startEngine({ models: [{ id: "X" }], waiting: 1, contextLength: 1048576 })
+  const dash = await startDash({
+    sparks: [spark({ id: "u1", isLocal: true, ports: [engine.port], rows: [row({ port: engine.port, modelId: "X", available: false })] })],
+  })
+  const magpie = mockMagpie()
+  const plugin = await makePlugin(magpie.input)
+  const auth = account(dash.base, engine.base)
+  const loader = await plugin.auth.loader(async () => auth)
+
+  await eventually(() => magpie.lastLoadFor("X") !== undefined)
+  const models = await plugin.provider.models({ models: {} }, { auth })
+  assert.ok(models.X, "listed: the engine answers, whatever the dash's row claims")
+  assert.equal(models.X.limit.context, 1048576)
+
+  // and the reverse: a row claiming the port up cannot keep a dead engine
+  // listed. Until the next poll ticks, forwarding throws to magpie (its
+  // failover signal); once own health marks the engine down, the plugin
+  // answers 503 itself.
+  await engine.close()
+  const gone = await eventually(async () => {
+    try {
+      const res = await loader.fetch("http://placeholder/v1/chat/completions", chat("X"))
+      return res.status === 503 ? res : null
+    } catch { return null } // forwarding still throwing: the poll hasn't ticked
+  })
+  assert.ok(gone, "the engine's own health decides down: magpie fails over")
+})
+
+test("dash + engine: the dash's served set narrows, never replaces", async () => {
+  // llama-swap shape: the engine lists configured models (X, Y), the dash
+  // sees only the loaded one (X) — the hint trims Y. The reverse lag (the
+  // row names a model the engine no longer serves) must never erase what
+  // the engine lists: a hint that intersects nothing leaves the list whole.
+  const engine = await startEngine({ models: [{ id: "X" }, { id: "Y" }], contextLength: 1048576 })
+  const dash = await startDash({
+    sparks: [spark({ id: "u1", isLocal: true, ports: [engine.port], rows: [row({ port: engine.port, modelId: "X" })] })],
+  })
+  const magpie = mockMagpie()
+  const plugin = await makePlugin(magpie.input)
+  const auth = account(dash.base, engine.base)
+  await plugin.auth.loader(async () => auth)
+
+  await eventually(() => magpie.lastLoadFor("X") !== undefined)
+  const trimmed = await eventually(async () => {
+    const m = await plugin.provider.models({ models: {} }, { auth })
+    return m.X && !m.Y ? m : null
+  })
+  assert.ok(trimmed, "the loaded model is listed, the unloaded one trimmed (llama-swap eviction)")
+
+  // the row then names a model the engine does not serve at all: the hint
+  // intersects nothing, so the engine's own list stands, whole
+  dash.setSparks([spark({ id: "u1", isLocal: true, ports: [engine.port], rows: [row({ port: engine.port, modelId: "ghost" })] })])
+  await eventually(async () => {
+    const m = await plugin.provider.models({ models: {} }, { auth })
+    return m.X && !m.ghost ? m : null
+  })
+  const after = await plugin.provider.models({ models: {} }, { auth })
+  assert.ok(after.X, "the engine's own list survives a row that names nothing it serves")
+  assert.equal(after.ghost, undefined, "the dash never adds models the engine does not list")
+})
+
+test("config: a stored context follows the engine's reality", async () => {
+  // Health away: a stored real context is kept (a fresh read has none to
+  // offer). Health back: the stored entry is replaced with the fresh one —
+  // the old ??= froze the first write, default or not, forever.
+  const engine = await startEngine({ models: [{ id: "X" }], contextLength: 1048576, failHealth: true })
+  const dash = await startDash({
+    sparks: [spark({ id: "u1", isLocal: true, ports: [engine.port], rows: [row({ port: engine.port, modelId: "X" })] })],
+  })
+  const magpie = mockMagpie()
+  const plugin = await makePlugin(magpie.input)
+  await plugin.auth.loader(async () => account(dash.base, engine.base))
+
+  const cfg = { provider: { sparkdash: { models: { X: { limit: { context: 1048576 } } } } } }
+  await plugin.config(cfg)
+  assert.equal(cfg.provider.sparkdash.models.X.limit.context, 1048576, "kept: the engine's context is unknown right now")
+
+  engine.set({ failHealth: false })
+  const healed = await eventually(async () => {
+    const models = await plugin.provider.models({ models: {} }, { auth: account(dash.base, engine.base) })
+    return models.X.limit.context === 1048576 ? models : null
+  })
+  assert.ok(healed, "the engine's context landed")
+
+  const cfg2 = { provider: { sparkdash: { models: { X: { limit: { context: 131072 } } } } } }
+  await plugin.config(cfg2)
+  assert.equal(cfg2.provider.sparkdash.models.X.limit.context, 1048576, "replaced: the engine knows its context again")
 })
 
 test("engine away → the plugin answers 503, magpie fails over", async () => {

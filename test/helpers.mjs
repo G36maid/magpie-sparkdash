@@ -42,9 +42,10 @@ export async function startEngine({
   contextLength = 131072,
   apiKey,
   fail = false,
+  failHealth = false, // /health away, /v1/models fine: TensorFold restarting
   noHealth = false, // vLLM shape: no /health with a queue gauge
 } = {}) {
-  const state = { waiting, running, slotsTotal, models: models ?? [{ id: "model-1" }] }
+  const state = { waiting, running, slotsTotal, models: models ?? [{ id: "model-1" }], failHealth }
   const requests = []
   const server = http.createServer((req, res) => {
     const auth = req.headers.authorization
@@ -55,6 +56,7 @@ export async function startEngine({
       return json(res, { data: state.models.map((m) => (typeof m === "string" ? { id: m } : m)) })
     }
     if (req.url === "/health") {
+      if (state.failHealth) { res.destroy(); return }
       if (noHealth) return res.writeHead(404).end()
       return json(res, {
         ok: true,
