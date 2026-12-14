@@ -11,10 +11,14 @@ A [magpie](https://github.com/yetone/magpie) plugin provider fed by
 and every engine in the fleet becomes a `sparkdash/<model>` provider — and
 magpie stops standing in an engine's queue when other clients have filled it.
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![sparkDash](https://img.shields.io/badge/sparkDash-%E2%89%A52.31-orange)](https://github.com/MiaAI-Lab/sparkDash)
-[![magpie](https://img.shields.io/badge/magpie-plugin-8A2BE2)](https://usemagpie.ai/docs/plugins)
-[![tests](https://img.shields.io/badge/tests-75%20checks-success)](test/)
+[![CI](https://img.shields.io/github/actions/workflow/status/G36maid/magpie-sparkdash/test.yml?branch=main&style=flat-square&label=CI)](https://github.com/G36maid/magpie-sparkdash/actions/workflows/test.yml)
+[![npm](https://img.shields.io/npm/v/magpie-sparkdash?style=flat-square)](https://www.npmjs.com/package/magpie-sparkdash)
+[![downloads](https://img.shields.io/npm/dm/magpie-sparkdash?style=flat-square)](https://www.npmjs.com/package/magpie-sparkdash)
+[![release](https://img.shields.io/github/v/release/G36maid/magpie-sparkdash?style=flat-square)](https://github.com/G36maid/magpie-sparkdash/releases)
+[![license](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
+[![sparkDash](https://img.shields.io/badge/sparkDash-%E2%89%A52.31-orange?style=flat-square)](https://github.com/MiaAI-Lab/sparkDash)
+[![magpie](https://img.shields.io/badge/magpie-plugin-8A2BE2?style=flat-square)](https://usemagpie.ai/docs/plugins)
+[![tests](https://img.shields.io/badge/tests-75%20checks-success?style=flat-square)](test/)
 
 </div>
 
