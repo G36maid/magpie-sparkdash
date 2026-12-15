@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap');
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1280px; height: 640px; overflow: hidden;
+    background: #08090c; color: #f4f4f5;
+    font-family: 'Inter', 'Adwaita Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: geometricPrecision;
+  }
+  .code { font-family: 'JetBrains Mono', 'BlexMono Nerd Font', monospace; }
+  .canvas {
+    position: relative; width: 1280px; height: 640px;
+    background:
+      radial-gradient(960px 420px at 50% -12%, rgba(255, 255, 255, 0.045), transparent 70%),
+      radial-gradient(260px 190px at 88% 52%, rgba(240, 176, 58, 0.085), transparent 72%),
+      linear-gradient(180deg, #0b0c10 0%, #07080b 100%);
+    padding: 44px 56px 38px;
+    display: flex; flex-direction: column; justify-content: space-between;
+  }
+  .grid-bg {
+    position: absolute; inset: 0;
+    background-image:
+      linear-gradient(rgba(255,255,255,0.022) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,0.022) 1px, transparent 1px);
+    background-size: 32px 32px;
+    mask-image: radial-gradient(ellipse 80% 78% at 50% 48%, black 30%, transparent 100%);
+  }
+  .top {
+    position: relative; z-index: 3;
+    display: flex; justify-content: space-between; align-items: flex-end;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+  .brand img { width: 34px; height: 34px; border-radius: 8px; }
+  .brand .x { color: #52525b; font-size: 14px; font-weight: 600; }
+  .brand .name {
+    font-size: 14.5px; font-weight: 600; letter-spacing: -0.01em; color: #f0b03a;
+    background: rgba(240,176,58,0.1); border: 1px solid rgba(240,176,58,0.28);
+    padding: 4px 13px; border-radius: 999px;
+  }
+  h1 {
+    font-size: 46px; font-weight: 800; letter-spacing: -0.038em; line-height: 1.06; color: #fff;
+  }
+  h1 span { color: #a1a1aa; font-weight: 500; }
+  .tag-right {
+    font-size: 15.5px; color: #a1a1aa; text-align: right; line-height: 1.45; letter-spacing: -0.01em;
+    padding-bottom: 2px;
+  }
+  .tag-right b { color: #f4f4f5; font-weight: 600; }
+
+  .hero-sankey {
+    position: relative; z-index: 3;
+    width: 1168px; height: 344px;
+  }
+
+  /* =========================================================================
+     UNIFIED 10px FLEX COLUMNS (Left & Right)
+     - Both title rows: height 28px
+     - Both meta rows (4 req / slots 4/4): height 24px
+     - Every vertical gap between siblings: exact 10px
+     - Both columns align flush with blue bar bottom (y = 316px)
+     ========================================================================= */
+
+  /* Left column: x=0..196 (20px gutter to left bar at x=216), y=116..316 (h=200px) */
+  .col-left {
+    position: absolute; left: 0; top: 116px; width: 196px; height: 200px;
+    display: flex; flex-direction: column; align-items: flex-end; gap: 10px;
+    z-index: 4;
+  }
+  .title-row {
+    height: 28px; display: flex; align-items: center; gap: 9px; flex-shrink: 0;
+  }
+  .title-row img { width: 28px; height: 28px; border-radius: 7px; box-shadow: 0 4px 12px rgba(0,0,0,0.6); }
+  .title-row b { font-size: 23px; font-weight: 700; letter-spacing: -0.025em; line-height: 1; }
+  .title-row.mp b { color: #fff; }
+  .title-row.sd b { color: #fbbf24; }
+
+  .meta-row {
+    height: 20px; display: flex; align-items: center; gap: 8px; flex-shrink: 0;
+  }
+  .meta-pill {
+    display: inline-flex; align-items: center;
+    font-size: 15px; font-weight: 600; line-height: 1;
+  }
+  .meta-pill.mp { color: #e4e4e7; }
+  .meta-pill.sd { color: #fbbf24; }
+  .rs-sub { font-size: 14.5px; color: #a1a1aa; font-weight: 500; line-height: 1; }
+
+  .mini-ui {
+    position: relative; width: 100%; flex: 1;
+    border-radius: 10px; overflow: hidden;
+    border: 1px solid rgba(255,255,255,0.12);
+    background: #0d0e12;
+    box-shadow: 0 16px 36px rgba(0,0,0,0.75);
+  }
+  .mini-mp { border-color: rgba(96,165,250,0.3); }
+  .mini-mp img { width: 122%; position: absolute; top: -30px; left: -12px; }
+
+  .mini-sd { border-color: rgba(240,176,58,0.34); }
+  .mini-sd img { width: 175%; position: absolute; top: -2px; left: -2px; }
+
+  /* Right column: x=744..940 (20px gutter from right bar x=724), y=26..316 (h=290px)
+     28 (sparkDash) + 10 + 24 (slots 4/4) + 10 + 164 (mini-sd) + 10 + 44 (Other providers) = 290px! */
+  .col-right {
+    position: absolute; left: 744px; top: 26px; width: 196px; height: 290px;
+    display: flex; flex-direction: column; align-items: flex-start; gap: 10px;
+    z-index: 4;
+  }
+  .other-row {
+    height: 44px; display: flex; align-items: center; flex-shrink: 0;
+    font-size: 22px; font-weight: 700; letter-spacing: -0.02em; color: #93c5fd; line-height: 1;
+    white-space: nowrap;
+  }
+
+  /* Far-right stacked official gold DGX Spark */
+  .iso-spark {
+    position: absolute; right: 2px; top: 62px; width: 204px; z-index: 4;
+  }
+  .iso-spark img.bot {
+    position: absolute; top: 58px; left: 0; width: 202px;
+    filter: drop-shadow(0 20px 26px rgba(0,0,0,0.9)) brightness(0.8);
+  }
+  .iso-spark img.top {
+    position: absolute; top: 0; left: 0; width: 202px;
+    filter: drop-shadow(0 18px 22px rgba(0,0,0,0.8));
+  }
+
+  .mini-tag {
+    position: absolute; bottom: 6px; right: 6px; z-index: 5;
+    font-size: 11.5px; font-weight: 600; padding: 3px 8px; border-radius: 5px; line-height: 1;
+    background: rgba(8,9,12,0.88); border: 1px solid rgba(255,255,255,0.14);
+    color: #e4e4e7;
+  }
+  .mini-sd .mini-tag { border-color: rgba(240,176,58,0.35); color: #fbbf24; }
+  .mini-mp .mini-tag { border-color: rgba(96,165,250,0.35); color: #93c5fd; }
+
+  .foot {
+    position: relative; z-index: 3;
+    display: flex; justify-content: space-between; align-items: center;
+    padding-top: 16px; border-top: 1px solid rgba(255,255,255,0.08);
+    font-size: 15px; color: #a1a1aa; line-height: 1;
+  }
+  .foot b { color: #e4e4e7; font-weight: 600; }
+  .foot-pills { display: flex; gap: 20px; align-items: center; }
+  .foot-pills span b { color: #fbbf24; font-weight: 600; }
+</style>
+</head>
+<body>
+<div class="canvas">
+  <div class="grid-bg"></div>
+  <div class="top">
+    <div>
+      <div class="brand">
+        <img src="./refs/magpie-icon-trimmed.png" />
+        <span class="x">×</span>
+        <img src="../../icon.png" />
+        <span class="name">magpie-sparkdash</span>
+      </div>
+      <h1>Live overflow routing <span>for DGX Spark.</span></h1>
+    </div>
+    <div class="tag-right">
+      <b>magpie → sparkDash → Spark</b><br/>
+      Take free slots · reroute overflow
+    </div>
+  </div>
+
+  <div class="hero-sankey">
+    <!-- Left Flex Column (exact 10px gaps) -->
+    <div class="col-left">
+      <div class="title-row mp">
+        <img src="./refs/magpie-icon-trimmed.png" />
+        <b>magpie</b>
+      </div>
+      <div class="meta-row">
+        <span class="meta-pill mp">4 req</span>
+      </div>
+      <div class="mini-ui mini-mp">
+        <img src="./refs/magpie-routing-dark.png" />
+      </div>
+    </div>
+
+    <svg width="1168" height="344" viewBox="0 0 1168 344" fill="none">
+      <defs>
+        <linearGradient id="s2-dir" x1="216" y1="0" x2="714" y2="0" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#f87171" stop-opacity="0.58"/>
+          <stop offset="100%" stop-color="#f0b03a" stop-opacity="0.38"/>
+        </linearGradient>
+        <linearGradient id="s2-loc" x1="216" y1="0" x2="714" y2="0" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#22c55e" stop-opacity="0.58"/>
+          <stop offset="55%" stop-color="#84cc16" stop-opacity="0.48"/>
+          <stop offset="100%" stop-color="#f0b03a" stop-opacity="0.64"/>
+        </linearGradient>
+        <linearGradient id="s2-ov" x1="216" y1="0" x2="714" y2="0" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#60a5fa" stop-opacity="0.56"/>
+          <stop offset="100%" stop-color="#818cf8" stop-opacity="0.68"/>
+        </linearGradient>
+      </defs>
+
+      <!-- Left Direct Caller Label (exact vertical center of y=34..78 -> 56, 20px left of x=216) -->
+      <text x="196" y="56" text-anchor="end" dominant-baseline="central" fill="#fca5a5" font-family="'Inter', 'Adwaita Sans', sans-serif" font-size="21" font-weight="700" letter-spacing="-0.02em">1 direct</text>
+
+      <!-- Ribbons first (underneath bars, flush to inner bar edge with 1px overlap so zero seam at any zoom) -->
+      <path d="M225 34 C422 34, 514 26, 715 26 L715 70 C514 70, 422 78, 225 78 Z" fill="url(#s2-dir)"/>
+      <path d="M225 136 C438 136, 500 74, 715 74 L715 206 C500 206, 438 268, 225 268 Z" fill="url(#s2-loc)"/>
+      <path d="M225 272 C438 272, 500 272, 715 272 L715 316 C500 316, 438 316, 225 316 Z" fill="url(#s2-ov)"/>
+
+      <!-- Left Bars (outer-left rounded r=3.5, inner-right completely flat flush with ribbons) -->
+      <path d="M219.5 34 H226 V78 H219.5 A3.5 3.5 0 0 1 216 74.5 V37.5 A3.5 3.5 0 0 1 219.5 34 Z" fill="#f87171"/>
+      <path d="M219.5 136 H226 V268 H219.5 A3.5 3.5 0 0 1 216 264.5 V139.5 A3.5 3.5 0 0 1 219.5 136 Z" fill="#22c55e"/>
+      <path d="M219.5 272 H226 V316 H219.5 A3.5 3.5 0 0 1 216 312.5 V275.5 A3.5 3.5 0 0 1 219.5 272 Z" fill="#60a5fa"/>
+
+      <!-- Right Bars (inner-left completely flat flush with ribbons, outer-right rounded r=3.5) -->
+      <path d="M714 26 H720.5 A3.5 3.5 0 0 1 724 29.5 V66.5 A3.5 3.5 0 0 1 720.5 70 H714 Z" fill="#f87171"/>
+      <path d="M714 74 H720.5 A3.5 3.5 0 0 1 724 77.5 V202.5 A3.5 3.5 0 0 1 720.5 206 H714 Z" fill="#f0b03a"/>
+      <path d="M714 272 H720.5 A3.5 3.5 0 0 1 724 275.5 V312.5 A3.5 3.5 0 0 1 720.5 316 H714 Z" fill="#60a5fa"/>
+
+      <!-- Ribbon Center Labels (exact mathematical vertical center of each ribbon at x=470) -->
+      <text x="470" y="52" text-anchor="middle" dominant-baseline="central" fill="#fecaca" font-family="'Inter', 'Adwaita Sans', sans-serif" font-size="16" font-weight="600">1 occupied</text>
+      <text x="470" y="171" text-anchor="middle" dominant-baseline="central" fill="#fef3c7" font-family="'Inter', 'Adwaita Sans', sans-serif" font-size="20" font-weight="700" letter-spacing="-0.015em">3 → DGX Spark</text>
+      <text x="470" y="294" text-anchor="middle" dominant-baseline="central" fill="#dbeafe" font-family="'Inter', 'Adwaita Sans', sans-serif" font-size="16.5" font-weight="600">1 overflow → other providers</text>
+    </svg>
+
+    <!-- Right Flex Column (exact 10px gaps top-to-bottom: sparkDash -> slots 4/4 -> mini-sd -> Other providers) -->
+    <div class="col-right">
+      <div class="title-row sd">
+        <img src="../../icon.png" />
+        <b>sparkDash</b>
+      </div>
+      <div class="meta-row">
+        <span class="meta-pill sd">slots 4/4</span>
+        <span class="rs-sub">1 + 3</span>
+      </div>
+      <div class="mini-ui mini-sd">
+        <img src="./refs/mia-sparkdash-overview.png" />
+      </div>
+      <div class="other-row">Other providers</div>
+    </div>
+
+    <div class="iso-spark">
+      <img class="bot" src="./refs/dgx-spark-iso-clean.png" />
+      <img class="top" src="./refs/dgx-spark-iso-clean.png" />
+    </div>
+  </div>
+
+  <div class="foot">
+    <span><b class="code">sparkdash/&lt;model&gt;</b> · WS + /health live telemetry</span>
+    <div class="foot-pills">
+      <span><b>Fail-open</b></span>
+      <span style="color:#3f3f46;">·</span>
+      <span><b>Toggle off</b> → queue OK</span>
+    </div>
+  </div>
+</div>
+</body>
+</html>
