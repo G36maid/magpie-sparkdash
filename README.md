@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="banner.png" width="100%" alt="magpie-sparkdash — Your DGX Spark fleet, with live load in magpie">
+<img src=".github/social-preview/social-preview.png" width="100%" alt="magpie-sparkdash — Live overflow routing for DGX Spark">
 
 # magpie-sparkdash
 
